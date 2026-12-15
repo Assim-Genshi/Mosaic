@@ -57,7 +57,7 @@ final class SidebarUpdateHintView: NSView {
 
 		glassView.cornerRadius = Self.cornerRadius
 		glassView.effectIsInteractive = true
-		glassView.contentView = NSHostingView(
+		let hosting = NSHostingView(
 			rootView: SidebarUpdateHintContent(
 				state: state,
 				onExpandCollapsedTap: { [weak self] in self?.expandImmediatelyIfAvailable() },
@@ -66,6 +66,8 @@ final class SidebarUpdateHintView: NSView {
 				onDismissUpdated: { [weak self] in self?.onDismissUpdated?() }
 			)
 		)
+		hosting.sizingOptions = []
+		glassView.contentView = hosting
 		addSubview(glassView)
 		glassView.pinEdges(to: self)
 
@@ -296,7 +298,7 @@ private struct SidebarUpdateHintContent: View {
 					Color.clear
 			}
 		}
-		.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+		.frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .top)
 		.clipped()
 	}
 }

@@ -1,8 +1,9 @@
+import AppKit
+@testable import Mosaic
 import Sharing
 import Testing
 import Version
 import Foundation
-@testable import Mosaic
 import Synchronization
 
 extension CoreSuite {
