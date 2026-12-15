@@ -95,6 +95,7 @@ final class AddressBarLabelView: NSView {
 		statusButton.addSubview(statusField)
 
 		addSubviews(hostField, statusButton)
+		setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 		CATransaction.withoutAnimation {
 			statusButton.layer?.opacity = 0
 			statusButton.layer?.setValue(statusEnterOffsetY, forKeyPath: "transform.translation.y")
@@ -106,9 +107,14 @@ final class AddressBarLabelView: NSView {
 		fatalError("init(coder:) is unavailable")
 	}
 
+	private static func fittingSize(of field: NSTextField) -> NSSize {
+		field.sizeThatFits(NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude))
+	}
+
 	override var intrinsicContentSize: NSSize {
-		let statusWidth = currentState.isVisibleInAddressBar ? statusField.intrinsicContentSize.width : 0
-		return NSSize(width: max(hostField.intrinsicContentSize.width, statusWidth), height: NSView.noIntrinsicMetric)
+		let hostWidth = ceil(Self.fittingSize(of: hostField).width)
+		let statusWidth = currentState.isVisibleInAddressBar ? ceil(Self.fittingSize(of: statusField).width) : 0
+		return NSSize(width: max(hostWidth, statusWidth), height: NSView.noIntrinsicMetric)
 	}
 
 	override func hitTest(_ point: NSPoint) -> NSView? {
@@ -227,7 +233,7 @@ final class AddressBarLabelView: NSView {
 
 		let hostH = ceil(hostField.intrinsicContentSize.height)
 		let hostRestY = round((height - hostH) / 2)
-		let statusSize = statusField.intrinsicContentSize
+		let statusSize = Self.fittingSize(of: statusField)
 		let statusH = ceil(max(statusSize.height, 13))
 		let statusW = min(ceil(statusSize.width), width)
 		let statusX: CGFloat = isSidebar ? 0 : round((width - statusW) / 2)

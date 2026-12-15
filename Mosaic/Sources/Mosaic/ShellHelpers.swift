@@ -32,12 +32,27 @@ extension CALayer {
 		commitAnimation(anim, keyPath, from: from, to: to, key: key)
 	}
 
+	@discardableResult
 	func animateSpring(
 		_ keyPath: String, from: Any? = nil, to: Any, stiffness: CGFloat, damping: CGFloat,
 		initialVelocity: CGFloat = 0, maxDuration: CFTimeInterval? = nil, key: String? = nil
-	) {
+	) -> CFTimeInterval {
 		let anim = CASpringAnimation.make(keyPath: keyPath, stiffness: stiffness, damping: damping, initialVelocity: initialVelocity, maxDuration: maxDuration)
 		commitAnimation(anim, keyPath, from: from, to: to, key: key)
+		return anim.duration
+	}
+
+	@discardableResult
+	func animateSpring(
+		_ keyPath: String, from: Any? = nil, to: Any, spring: Spring,
+		initialVelocity: CGFloat = 0, maxDuration: CFTimeInterval? = nil, key: String? = nil
+	) -> CFTimeInterval {
+		let anim = CASpringAnimation.make(
+			keyPath: keyPath, mass: spring.mass, stiffness: spring.stiffness, damping: spring.damping,
+			initialVelocity: initialVelocity, maxDuration: maxDuration
+		)
+		commitAnimation(anim, keyPath, from: from, to: to, key: key)
+		return anim.duration
 	}
 
 	func animateKeyframes(
@@ -1163,60 +1178,219 @@ extension NSPopover {
 }
 
 @MainActor
-final class LoadingProgressBarView: NSView {
-	enum Edge { case top, bottom }
-	private let fillLayer = CALayer()
-	private var progress: Double = 0
+final class LoadingIndicatorView: NSView {
+	static let shortWidth: CGFloat = 48
+	static let longWidth: CGFloat = 128
+	static let barHeight: CGFloat = 4
+	static let maxOpacity: Float = 0.92
+	static let pulseMinScale: CGFloat = 0.88
+	static let pulseCycleDuration: CFTimeInterval = 1.6
+	static let switchToLongDelay: CFTimeInterval = 3.2
+	static let sweepCycleDuration: CFTimeInterval = 1.125
+	static let maxLoadingDuration: CFTimeInterval = 30.0
+	static let fadeOutSpring = Spring(response: 0.8, dampingRatio: 0.92)
+	static let expandSpring = Spring(response: 0.7, dampingRatio: 1.0)
+	private static let sweepRevealSpring = Spring(response: 0.45, dampingRatio: 1.0)
+	private static let pulseTiming = CAMediaTimingFunction(controlPoints: 0.37, 0, 0.63, 1)
+
+	private enum Phase: Equatable {
+		case idle, pulsing(startedAt: AnyClock<Duration>.Instant), sweeping, fadingOut
+		var isActive: Bool {
+			switch self {
+				case .pulsing, .sweeping: true
+				case .idle, .fadingOut: false
+			}
+		}
+	}
+
+	var onActiveChanged: ((Bool) -> Void)?
+
+	private let clock: AnyClock<Duration>
+	let capsuleLayer = CALayer()
+	let sweepLayer = CALayer()
+	private weak var boundWebView: MosaicWebView?
+	private var loadingObservation: NSKeyValueObservation?
+	private var timelineTask: Task<Void, Never>?
+	private var fillColor: NSColor = SpacePalette.defaultGraphite.overlay(dark: 0.78, light: 0.68)
+	private var trackColor: NSColor = SpacePalette.defaultGraphite.overlay(dark: 0.21, light: 0.18)
+	private var phase: Phase = .idle {
+		didSet {
+			if phase.isActive != oldValue.isActive {
+				onActiveChanged?(phase.isActive)
+			}
+		}
+	}
+
+	var isActive: Bool { phase.isActive }
+	var isSweeping: Bool { phase == .sweeping }
+	override var intrinsicContentSize: NSSize { NSSize(width: Self.longWidth, height: Self.barHeight) }
 
 	override init(frame frameRect: NSRect) {
+		@Dependency(\.continuousClock) var continuousClock
+		clock = AnyClock(continuousClock)
 		super.init(frame: frameRect)
-		wantsLayer = true; isHidden = true; layer?.addSublayer(fillLayer)
+		wantsLayer = true
+		layer?.masksToBounds = false
+		capsuleLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+		capsuleLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+		capsuleLayer.cornerRadius = Self.barHeight / 2
+		capsuleLayer.cornerCurve = .continuous
+		capsuleLayer.masksToBounds = true
+		sweepLayer.anchorPoint = .zero
+		sweepLayer.bounds = CGRect(x: 0, y: 0, width: Self.longWidth, height: Self.barHeight)
+		sweepLayer.backgroundColor = fillColor.cgColor
+		capsuleLayer.addSublayer(sweepLayer)
+		layer?.addSublayer(capsuleLayer)
+		reset()
 	}
 
 	@available(*, unavailable) required init?(coder _: NSCoder) {
 		fatalError("init(coder:) is unavailable")
 	}
 
+	override func hitTest(_: NSPoint) -> NSView? { nil }
+
 	override func layout() {
-		super.layout(); syncFillFrame()
+		super.layout()
+		CATransaction.withoutAnimation { capsuleLayer.position = CGPoint(x: bounds.midX, y: bounds.midY) }
 	}
 
-	func install(along edge: Edge = .bottom, of container: NSView) {
-		container.addSubview(self)
-		snp.makeConstraints {
-			$0.leading.trailing.equalToSuperview()
-			if edge == .top {
-				$0.top.equalToSuperview()
-			} else {
-				$0.bottom.equalToSuperview()
-			}
-			$0.height.equalTo(2)
+	func applyPalette(_ palette: SpacePalette) {
+		fillColor = palette.overlay(dark: 0.78, light: 0.68)
+		trackColor = palette.overlay(dark: 0.21, light: 0.18)
+		CATransaction.withoutAnimation {
+			sweepLayer.backgroundColor = fillColor.cgColor
+			capsuleLayer.backgroundColor = (isSweeping ? trackColor : fillColor).cgColor
 		}
 	}
 
-	func setColor(_ color: NSColor) {
-		CATransaction.withoutAnimation { fillLayer.backgroundColor = color.cgColor }
+	func retarget(_ webView: MosaicWebView?) {
+		if boundWebView === webView, (webView == nil) == (loadingObservation == nil) { return }
+		boundWebView = webView
+		loadingObservation = nil
+		reset()
+		guard let webView else { return }
+		if webView.isLoading { setLoading(true) }
+		loadingObservation = webView.observeOnMain(\.isLoading) { [weak self] view, _, _ in
+			self?.setLoading(view.isLoading)
+		}
 	}
 
-	func update(isLoading: Bool, progress: Double) {
-		self.progress = max(0, min(1, progress))
-		isHidden = !isLoading || self.progress <= 0.01
-		syncFillFrame()
+	func setLoading(_ loading: Bool) {
+		guard loading else { beginFadeOut(); return }
+		guard !isActive else { return }
+		let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+		let presWidth = capsuleLayer.presentation()?.bounds.width ?? capsuleLayer.bounds.width
+		timelineTask?.cancel()
+		resetLayers(scale: reduceMotion ? 1 : Self.pulseMinScale)
+		isHidden = false
+		phase = .pulsing(startedAt: clock.now)
+		if !reduceMotion, abs(presWidth - Self.shortWidth) > 0.5 {
+			capsuleLayer.animateSpring("bounds.size.width", from: presWidth, to: Self.shortWidth, spring: Self.fadeOutSpring, key: "width")
+		}
+		if reduceMotion {
+			capsuleLayer.animate("opacity", to: Self.maxOpacity * 0.8, duration: 0.25, key: "opacity")
+		} else {
+			for (keyPath, from, to) in [("opacity", Float(0) as Any, Self.maxOpacity as Any), ("transform.scale", Self.pulseMinScale, CGFloat(1))] {
+				let anim = CABasicAnimation(keyPath: keyPath)
+				anim.fromValue = from; anim.toValue = to; anim.duration = Self.pulseCycleDuration / 2
+				anim.autoreverses = true; anim.repeatCount = 2; anim.timingFunction = Self.pulseTiming
+				capsuleLayer.add(anim, forKey: keyPath)
+			}
+		}
+		timelineTask = Task { @MainActor [weak self, clock] in
+			if !reduceMotion {
+				try? await clock.sleep(for: .seconds(Self.switchToLongDelay))
+				guard !Task.isCancelled, let self, case .pulsing = self.phase else { return }
+				self.enterSweeping()
+			}
+			try? await clock.sleep(for: .seconds(reduceMotion ? Self.maxLoadingDuration : Self.maxLoadingDuration - Self.switchToLongDelay))
+			guard !Task.isCancelled, let self, self.isActive else { return }
+			self.beginFadeOut()
+		}
 	}
 
-	func bind(to webView: MosaicWebView, onLoadingChanged: (@MainActor (Bool) -> Void)? = nil) -> [NSKeyValueObservation] {
-		[
-			webView.observeOnMain(\.isLoading) { [weak self] view, _, _ in
-				self?.update(isLoading: view.isLoading, progress: view.estimatedProgress)
-				onLoadingChanged?(view.isLoading)
-			},
-			webView.observeOnMain(\.estimatedProgress) { [weak self] view, _, _ in
-				self?.update(isLoading: view.isLoading, progress: view.estimatedProgress)
-			},
-		]
+	func reset() {
+		timelineTask?.cancel()
+		timelineTask = nil
+		resetLayers()
+		isHidden = true
+		phase = .idle
 	}
 
-	private func syncFillFrame() {
-		CATransaction.withoutAnimation { fillLayer.frame = CGRect(x: 0, y: 0, width: bounds.width * CGFloat(progress), height: bounds.height) }
+	private func resetLayers(scale: CGFloat = pulseMinScale) {
+		capsuleLayer.removeAllAnimations()
+		sweepLayer.removeAllAnimations()
+		CATransaction.withoutAnimation {
+			sweepLayer.isHidden = true
+			capsuleLayer.backgroundColor = fillColor.cgColor
+			capsuleLayer.bounds = CGRect(x: 0, y: 0, width: Self.shortWidth, height: Self.barHeight)
+			capsuleLayer.transform = CATransform3DMakeScale(scale, scale, 1)
+			capsuleLayer.opacity = 0
+		}
+	}
+
+	private func enterSweeping() {
+		phase = .sweeping
+		capsuleLayer.removeAllAnimations()
+		CATransaction.withoutAnimation {
+			capsuleLayer.backgroundColor = trackColor.cgColor
+			capsuleLayer.transform = CATransform3DIdentity
+			sweepLayer.isHidden = false
+			sweepLayer.position = CGPoint(x: -Self.longWidth, y: 0)
+		}
+		capsuleLayer.animateSpring("bounds.size.width", from: Self.shortWidth, to: Self.longWidth, spring: Self.expandSpring, key: "width")
+		capsuleLayer.animateSpring("opacity", from: Float(0), to: Self.maxOpacity, spring: Self.sweepRevealSpring, key: "opacity")
+		let sweep = CABasicAnimation(keyPath: "position.x")
+		sweep.fromValue = -Self.longWidth; sweep.toValue = Self.longWidth * 2
+		sweep.duration = Self.sweepCycleDuration; sweep.repeatCount = .infinity
+		sweep.timingFunction = CAMediaTimingFunction(name: .linear)
+		sweepLayer.add(sweep, forKey: "sweep")
+	}
+
+	private func beginFadeOut() {
+		let prev = phase
+		guard prev.isActive else { return }
+		timelineTask?.cancel()
+		phase = .fadingOut
+
+		let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+		let pres = capsuleLayer.presentation()
+		let width = pres?.bounds.width ?? (prev == .sweeping ? Self.longWidth : Self.shortWidth)
+		var scale = (pres?.value(forKeyPath: "transform.scale.x") as? CGFloat) ?? 1
+		var opacity = pres?.opacity ?? (reduceMotion ? Self.maxOpacity * 0.8 : Self.maxOpacity)
+		var vel: CGFloat = 0
+
+		if case let .pulsing(startedAt) = prev, !reduceMotion {
+			let d = startedAt.duration(to: clock.now)
+			let t = max(0, Double(d.components.seconds) + Double(d.components.attoseconds) * 1e-18)
+			let w = 2 * .pi / Self.pulseCycleDuration
+			let wave = 0.5 * (1 - cos(w * t))
+			scale = Self.pulseMinScale + (1 - Self.pulseMinScale) * wave
+			opacity = Float(Double(Self.maxOpacity) * wave)
+			if wave > 0.005 { vel = min(12, max(-12, -0.5 * w * sin(w * t) / wave)) }
+		}
+
+		capsuleLayer.removeAllAnimations()
+		sweepLayer.removeAllAnimations()
+		CATransaction.withoutAnimation { sweepLayer.isHidden = true; capsuleLayer.backgroundColor = fillColor.cgColor }
+		guard opacity > 0.003 || abs(width - Self.shortWidth) > 0.5 else { reset(); return }
+
+		let duration: CFTimeInterval
+		if reduceMotion {
+			duration = 0.2
+			capsuleLayer.animate("opacity", from: opacity, to: Float(0), duration: duration, key: "opacity")
+		} else {
+			duration = max(
+				capsuleLayer.animateSpring("opacity", from: opacity, to: Float(0), spring: Self.fadeOutSpring, initialVelocity: vel, key: "opacity"),
+				capsuleLayer.animateSpring("bounds.size.width", from: width, to: Self.shortWidth, spring: Self.fadeOutSpring, key: "width"),
+				capsuleLayer.animateSpring("transform.scale", from: scale, to: Self.pulseMinScale, spring: Self.fadeOutSpring, initialVelocity: vel, key: "transform.scale")
+			)
+		}
+		timelineTask = Task { @MainActor [weak self, clock] in
+			try? await clock.sleep(for: .seconds(duration))
+			guard !Task.isCancelled, let self, self.phase == .fadingOut else { return }
+			self.reset()
+		}
 	}
 }

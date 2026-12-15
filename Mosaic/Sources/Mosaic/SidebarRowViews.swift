@@ -61,6 +61,7 @@ class HoverTableCellView: NSTableCellView {
 	}
 
 	func hoverDidChange() {}
+	var collapseIconView: NSImageView? { nil }
 	override func prepareForReuse() {
 		super.prepareForReuse(); isHovered = false; hoverDidChange()
 	}
@@ -251,6 +252,8 @@ final class SidebarTabCellView: HoverTableCellView {
 		}
 	}
 
+	override var collapseIconView: NSImageView? { iconView }
+
 	override func prepareForReuse() {
 		onClose = nil; onResetPinned = nil; onToggleMute = nil
 		isDriftedPinned = false; sleepsPinnedOnClose = false; portLabelText = nil; lastFadeKey = nil
@@ -293,6 +296,8 @@ final class SidebarFolderCellView: HoverTableCellView {
 		nameLabel.textColor = textColor
 		hoverDidChange()
 	}
+
+	override var collapseIconView: NSImageView? { iconView }
 
 	override func hoverDidChange() {
 		layer?.backgroundColor = (isHovered ? hoverFill : .clear).cgColor

@@ -9,16 +9,16 @@ extension CoreSuite.Store {
 	@Suite("BrowserStore")
 	@MainActor
 	struct BrowserStoreTests {
-		@Test func `Seeds default Personal profile, Home space, and Google tab`() {
+		@Test func `Seeds default Personal profile and Personal space with no initial tabs`() {
 			let store = BrowserStore()
-			#expect(store.profiles.map(\.name) == ["Personal"] && store.spaces.map(\.name) == ["Home"])
-			#expect(store.tabs.count == 1 && store.activeTab?.url == "https://www.google.com")
+			#expect(store.profiles.map(\.name) == ["Personal"] && store.spaces.map(\.name) == ["Personal"])
+			#expect(store.tabs.isEmpty && store.activeTabID == nil)
 		}
 
 		@Test(arguments: [TabKind.pinned, TabKind.favorite])
 		func `Closing pinned or favorite tab resets drifted URL and sleeps without deleting`(kind: TabKind) throws {
 			let store = BrowserStore()
-			let initialTabID = try #require(store.activeTabID)
+			let initialTabID = try #require(store.openTab(url: URL(string: "https://example.com")!, title: "Example", kind: .today)).id
 			let rootURL = try #require(URL(string: "https://github.com"))
 			let tab = try #require(store.openTab(url: rootURL, title: "GitHub", kind: kind))
 			#expect(store.tabs[id: tab.id]?.isPinnedURLDrifted == false)
@@ -41,7 +41,6 @@ extension CoreSuite.Store {
 		@Test func `Closing favorites with no Today tabs skips unloaded siblings and lands on empty window`() throws {
 			let store = BrowserStore()
 			let spaceID = try #require(store.activeSpaceID)
-			_ = try store.closeTab(#require(store.activeTabID))
 
 			let favA = try #require(store.openTab(url: URL(string: "https://x.com")!, title: "X", kind: .favorite))
 			let favB = try #require(store.openTab(url: URL(string: "https://chatgpt.com")!, title: "ChatGPT", kind: .favorite, select: false))
@@ -71,6 +70,7 @@ extension CoreSuite.Store {
 			let store = BrowserStore()
 			let spaceID = try #require(store.activeSpaceID)
 			let pinned = try #require(store.openTab(url: URL(string: "https://apple.com")!, kind: .pinned))
+			_ = try #require(store.openTab(url: URL(string: "https://example.com")!, kind: .today))
 			let dirty = try #require(store.openTab(url: URL(string: "https://draft.example.com")!, kind: .today))
 			let clean = try #require(store.openTab(url: URL(string: "https://swift.org")!, kind: .today))
 			#expect(store.todayTabs(in: spaceID).count == 3)
@@ -158,7 +158,7 @@ extension CoreSuite.Store {
 			} operation: {
 				let store = BrowserStore()
 				let personal = try #require(store.activeProfile)
-				let personalTab = try #require(store.activeTab)
+				let personalTab = try #require(store.openTab(url: URL(string: "https://example.com")!))
 				let work = store.createProfile(name: "Work")
 				let workSpace = try #require(store.createSpace(name: "Work", profileID: work.id))
 				let workTab = try #require(store.openTab(url: URL(string: "https://linear.app")!, in: workSpace.id))
@@ -205,7 +205,7 @@ extension CoreSuite.Store {
 				let store = BrowserStore()
 				let personalID = try #require(store.activeProfile?.id)
 				let personalSpaceID = try #require(store.activeSpaceID)
-				let activeOld = try #require(store.activeTab)
+				let activeOld = try #require(store.openTab(url: URL(string: "https://active.example.com")!, kind: .today, select: true))
 				let work = store.createProfile(name: "Work")
 				let workSpace = try #require(store.createSpace(name: "Work", profileID: work.id))
 
@@ -300,7 +300,7 @@ extension CoreSuite.Store {
 
 			#expect(privateStore.isTranslationSuppressed(for: "lemonde.fr", profileID: pid))
 			#expect(privateStore.searchHistory("secret").isEmpty && mainStore.searchHistory("secret").isEmpty)
-			#expect(mainStore.tabs.count == 1 && mainStore.lastActiveSpaceID == savedSpaceBefore)
+			#expect(mainStore.tabs.isEmpty && mainStore.lastActiveSpaceID == savedSpaceBefore)
 
 			_ = privateStore.closeTab(second.id)
 			#expect(privateStore.tabs.count == 1 && privateStore.undoLastClose().count == 1 && privateStore.tabs.count == 2)
@@ -314,7 +314,7 @@ extension CoreSuite.Store {
 			let otherProfileSpace = try #require(store.createSpace(name: "Work", profileID: workProfile.id))
 			store.selectSpace(homeSpace.id)
 
-			let first = try #require(store.activeTab)
+			let first = try #require(store.openTab(url: URL(string: "https://example.com")!, title: "Example"))
 			let second = try #require(store.openTab(url: URL(string: "https://apple.com")!, title: "Apple"))
 			let third = try #require(store.openTab(url: URL(string: "https://swift.org")!, title: "Swift"))
 
@@ -352,7 +352,7 @@ extension CoreSuite.Store {
 			_ = try #require(store.openTab(url: URL(string: "https://other.example")!, in: otherSpace.id))
 			store.selectSpace(homeSpace.id)
 
-			let first = try #require(store.activeTab)
+			let first = try #require(store.openTab(url: URL(string: "https://first.example")!, kind: .today, in: homeSpace.id))
 			let fav = try #require(store.openTab(url: URL(string: "https://fav.example")!, kind: .favorite, in: homeSpace.id))
 			let folder = try #require(store.createFolder(name: "Docs", in: homeSpace.id))
 			let pinnedInFolder = try #require(store.openTab(url: URL(string: "https://docs.example")!, kind: .pinned, in: homeSpace.id, folderID: folder.id))

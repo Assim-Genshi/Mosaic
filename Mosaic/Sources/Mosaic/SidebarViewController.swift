@@ -125,7 +125,6 @@ final class SidebarViewController: NSViewController {
 	private let pinnedExtensionsBar = PinnedExtensionsBarView()
 	private let copyURLButton = HoverIconButton(cornerRadius: 6)
 	private let siteControlsButton = HoverIconButton(cornerRadius: 6)
-	private let progressBar = LoadingProgressBarView()
 
 	private let spaceCarouselClipView = NSView()
 	private var cachedPages: [UUID: SpacePageView] = [:]
@@ -255,7 +254,7 @@ final class SidebarViewController: NSViewController {
 			}
 		}
 		if needsReload {
-			page.reloadOutline()
+			page.reloadOutline(animated: false)
 		}
 		page.scrollTabIntoView(tabID)
 	}
@@ -583,20 +582,19 @@ final class SidebarViewController: NSViewController {
 			backButton.isEnabled = false
 			forwardButton.isEnabled = false
 			reloadButton.setReloadIcon(isLoading: false)
-			progressBar.update(isLoading: false, progress: 0)
 			updateAddressField()
 			return
 		}
 		backButton.isEnabled = webView.canGoBack
 		forwardButton.isEnabled = webView.canGoForward
 		reloadButton.setReloadIcon(isLoading: webView.isLoading)
-		progressBar.update(isLoading: webView.isLoading, progress: webView.estimatedProgress)
 		updateAddressField()
 		toolbarObservations = [
 			webView.observeOnMain(\.canGoBack) { [weak self] view, _, _ in self?.backButton.isEnabled = view.canGoBack },
 			webView.observeOnMain(\.canGoForward) { [weak self] view, _, _ in self?.forwardButton.isEnabled = view.canGoForward },
 			webView.observeOnMain(\.displayedURL) { [weak self] _, _, _ in self?.updateAddressField() },
-		] + progressBar.bind(to: webView) { [weak self] in self?.reloadButton.setReloadIcon(isLoading: $0) }
+			webView.observeOnMain(\.isLoading) { [weak self] view, _, _ in self?.reloadButton.setReloadIcon(isLoading: view.isLoading) },
+		]
 	}
 
 	private func startObserving() {
@@ -607,7 +605,6 @@ final class SidebarViewController: NSViewController {
 			self.lastSpaceChrome = key
 			let palette = space.palette
 			self.currentPalette = palette
-			self.progressBar.setColor(palette.accent)
 			let toolbarTint = palette.primaryText.withAlphaComponent(0.78)
 			for btn in [self.sidebarToggleButton, self.backButton, self.forwardButton, self.reloadButton] {
 				btn.contentTintColor = toolbarTint
@@ -826,7 +823,6 @@ final class SidebarViewController: NSViewController {
 		addressOverlayStack.snp.makeConstraints { $0.trailing.equalToSuperview().inset(4); $0.centerY.equalToSuperview() }
 		addressContainer.onClick = { [weak self] in self?.host?.presentCommandPalette(mode: .openLocation) }
 		addressContainer.onHoverChanged = { [weak self] _ in self?.updateAddressOverlay() }
-		progressBar.install(of: addressContainer)
 		addressContainer.snp.makeConstraints { $0.height.equalTo(36) }
 
 		downloadsTray.onPreviewFile = { [weak self] in self?.host?.previewDownloadedFile($0, sourceScreenRect: $1) }

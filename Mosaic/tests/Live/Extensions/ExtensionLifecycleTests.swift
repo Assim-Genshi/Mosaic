@@ -258,7 +258,7 @@ extension LiveSuite {
 
 					let session = AppSession()
 					let profileID = try #require(session.store.activeProfile?.id)
-					let initialTabID = try #require(session.store.activeTabID)
+					let initialTabID = try #require(session.store.openTab(url: URL(string: "https://example.com")!)).id
 					defer {
 						session.stop()
 						for live in session.pool.liveSessions {

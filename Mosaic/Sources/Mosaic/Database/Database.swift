@@ -184,19 +184,12 @@ extension DependencyValues {
 
 	private func seedIfEmpty(_ database: any DatabaseWriter) throws {
 		let now = date.now
-		let (profileID, spaceID, tabID) = (uuid(), uuid(), uuid())
+		let (profileID, spaceID) = (uuid(), uuid())
 		try database.write { db in
 			guard try Profile.fetchCount(db) == 0 else { return }
 			try Profile.insert { Profile(id: profileID, name: "Personal", createdAt: now) }.execute(db)
 			try Space.insert {
-				Space(id: spaceID, profileID: profileID, name: "Home", iconName: "🏠", activeTabID: tabID)
-			}.execute(db)
-			try TabRecord.insert {
-				TabRecord(
-					id: tabID, profileID: profileID, spaceID: spaceID, kind: .today,
-					title: SearchEngine.google.name, url: SearchEngine.google.homeURL.absoluteString,
-					createdAt: now, lastActivatedAt: now, lastNavigatedAt: now
-				)
+				Space(id: spaceID, profileID: profileID, name: "Personal", iconName: "🏠")
 			}.execute(db)
 		}
 	}

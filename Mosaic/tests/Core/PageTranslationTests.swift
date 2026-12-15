@@ -1,8 +1,9 @@
+import AppKit
+@testable import Mosaic
 import Testing
 import WebKitSPI
 import CustomDump
 import Foundation
-@testable import Mosaic
 
 extension CoreSuite {
 	@Suite("Webpage Translation Core")

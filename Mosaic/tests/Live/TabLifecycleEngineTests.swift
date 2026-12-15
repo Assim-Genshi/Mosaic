@@ -1,9 +1,10 @@
 import os
 import AppKit
 import WebKit
+@testable import Mosaic
 import Testing
 import Foundation
-@testable import Mosaic
+import Dependencies
 
 extension LiveSuite {
 	@Suite("Tab Pool, Lifecycle, Adoption & Background Loading")
@@ -32,7 +33,7 @@ extension LiveSuite {
 
 				let store = BrowserStore()
 				let spaceID = try #require(store.activeSpaceID)
-				let activeTab = try #require(store.activeTab)
+				let activeTab = try #require(store.openTab(url: URL(string: "https://active.example.com")!, kind: .today, in: spaceID, select: true))
 				let managedPool = WebTabPool(store: store, runtime: MosaicEngineRuntime(), persistence: persistence)
 				_ = managedPool.ensureSession(tabID: activeTab.id, profileID: activeTab.profileID, url: nil)
 				for i in 1...8 {
@@ -135,9 +136,9 @@ extension LiveSuite {
 			defer { server.stop() }
 
 			let store = BrowserStore()
+			let sourceTab = try #require(store.openTab(url: URL(string: "about:blank")!, kind: .today, select: true))
 			let runtime = MosaicEngineRuntime()
 			try await withMainWindow(store: store, runtime: runtime) { controller, pool, window in
-				let sourceTab = try #require(store.activeTab)
 				let sourceSession = controller.ensureTabSession(for: sourceTab, restoreFromDisk: false)
 				let sourceURL = server.url("/source")
 

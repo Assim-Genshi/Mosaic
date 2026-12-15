@@ -265,7 +265,7 @@ extension CoreSuite.Store {
 			} operation: {
 				let store = BrowserStore()
 				let profileID = try #require(store.activeProfile?.id)
-				let tab = try #require(store.activeTab)
+				let tab = try #require(store.openTab(url: URL(string: "https://example.com")!))
 
 				let (lookalike, ghSwift, ghDocs, pfVideo) = (
 					URL(string: "https://notgithub.com/swift")!,

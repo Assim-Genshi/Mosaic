@@ -29,7 +29,7 @@ class AuxiliaryBrowserWindowController: BrowserWindowController {
 	}
 
 	var observations: [NSKeyValueObservation] = []
-	let progressBar = LoadingProgressBarView()
+	let loadingIndicator = LoadingIndicatorView()
 	private var didDetachDelegate = false
 
 	init(
@@ -69,6 +69,7 @@ class AuxiliaryBrowserWindowController: BrowserWindowController {
 		viewportView.isFramed = edgeInset > 0
 		viewportView.contentView.mountWebViewport(webView, findBar: findBar, pageOverlay: pageOverlay)
 		pageOverlay.retarget(webView)
+		loadingIndicator.retarget(webView)
 		backgroundView.addSubview(viewportView)
 		viewportView.snp.makeConstraints {
 			$0.leading.trailing.bottom.equalToSuperview().inset(edgeInset)
@@ -81,6 +82,7 @@ class AuxiliaryBrowserWindowController: BrowserWindowController {
 		dismissCopiedURLToast()
 		findBar.dismiss()
 		pageOverlay.retarget(nil)
+		loadingIndicator.retarget(nil)
 		observations.removeAll()
 		detachDelegateOnce(closing: true)
 		onClosed?(self)
@@ -143,15 +145,14 @@ final class PopupWindowController: AuxiliaryBrowserWindowController {
 			btn.contentTintColor = palette.secondaryText
 			btn.hoverFill = palette.hoverFill
 		}
-		progressBar.setColor(palette.accent)
+		loadingIndicator.applyPalette(palette)
 
 		let navStack = NSStackView.make(.horizontal, spacing: 2, views: [backButton, forwardButton, reloadButton])
 		hostLabel.configureLabel(size: 12, weight: .medium, color: palette.primaryText.withAlphaComponent(0.85), lineBreak: .byTruncatingMiddle, compressible: true)
 		hostLabel.alignment = .center
 
 		let headerBar = NSView()
-		headerBar.addSubviews(navStack, hostLabel)
-		progressBar.install(of: headerBar)
+		headerBar.addSubviews(navStack, hostLabel, loadingIndicator)
 		backgroundView.addSubview(headerBar)
 		headerBar.snp.makeConstraints { $0.leading.trailing.top.equalToSuperview(); $0.height.equalTo(38) }
 		navStack.snp.makeConstraints { $0.leading.equalToSuperview().offset(78); $0.centerY.equalToSuperview() }
@@ -161,8 +162,13 @@ final class PopupWindowController: AuxiliaryBrowserWindowController {
 			$0.centerX.equalToSuperview().priority(.low)
 			$0.centerY.equalToSuperview()
 		}
+		loadingIndicator.snp.makeConstraints {
+			$0.centerX.equalTo(hostLabel)
+			$0.bottom.equalToSuperview().inset(2)
+		}
 		mountViewport(below: headerBar.snp.bottom)
 
+		reloadButton.setReloadIcon(isLoading: webView.isLoading)
 		observations = [
 			webView.observeOnMain(\.displayedURL) {
 				[weak self] view, _, _ in if let url = view.displayedURL {
@@ -176,9 +182,8 @@ final class PopupWindowController: AuxiliaryBrowserWindowController {
 			},
 			webView.observeOnMain(\.canGoBack) { [weak self] view, _, _ in self?.backButton.isEnabled = view.canGoBack },
 			webView.observeOnMain(\.canGoForward) { [weak self] view, _, _ in self?.forwardButton.isEnabled = view.canGoForward },
-		] + progressBar.bind(to: webView) { [weak self] in
-			self?.reloadButton.setReloadIcon(isLoading: $0)
-		}
+			webView.observeOnMain(\.isLoading) { [weak self] view, _, _ in self?.reloadButton.setReloadIcon(isLoading: view.isLoading) },
+		]
 	}
 
 	private func updateHostLabel(for url: URL) {

@@ -33,7 +33,7 @@ final class PeekOverlayController: NSViewController {
 	private let backdropView = PeekBackdropView()
 	private let shadowHost = NSView()
 	private let cardView = NSView()
-	private let progressBar = LoadingProgressBarView()
+	private let loadingIndicator = LoadingIndicatorView()
 	private let floatingButtons = NSStackView.make(.vertical, spacing: 10, alignment: .centerX)
 	private lazy var backgroundDimView: PassthroughView = {
 		let v = PassthroughView()
@@ -135,17 +135,19 @@ final class PeekOverlayController: NSViewController {
 				self.onIndicatorChanged?(host, image)
 			}
 		}
+		loadingIndicator.retarget(webView)
 		observations = [
 			webView.observeOnMain(\.url) { [weak self] view, _, _ in
 				guard let self, self.phase == .active, let host = view.url?.normalizedHost, host != self.currentHost else { return }
 				self.currentHost = host
 				self.onIndicatorChanged?(host, self.isPrivate ? nil : FaviconCache.shared.cachedImage(for: host))
 			},
-		] + progressBar.bind(to: webView) { [weak self] loading in
-			if !loading {
-				self?.scheduleWebViewReveal()
-			}
-		}
+			webView.observeOnMain(\.isLoading) { [weak self] view, _, _ in
+				if !view.isLoading {
+					self?.scheduleWebViewReveal()
+				}
+			},
+		]
 	}
 
 	func mountAndStartLoading(in container: NSView) {
@@ -281,6 +283,7 @@ final class PeekOverlayController: NSViewController {
 			cancelTransitionTask()
 			clearMorph()
 			findBar.dismiss()
+			loadingIndicator.retarget(nil)
 			CATransaction.withoutAnimation { shadowHost.layer?.opacity = 1; floatingButtons.layer?.opacity = 1 }
 			setBackgroundDimmed(false)
 			view.removeFromSuperview()
@@ -292,6 +295,7 @@ final class PeekOverlayController: NSViewController {
 			if isWebViewRevealed || !webView.isLoading {
 				isWebViewRevealed = true; webView.alphaValue = 1
 			}
+			loadingIndicator.retarget(webView)
 			container.layoutSubtreeIfNeeded()
 			container.window?.focus(webView)
 		}
@@ -326,6 +330,7 @@ final class PeekOverlayController: NSViewController {
 		}
 
 		let startRect = activeMorph?.presentationFrame ?? shadowHost.frame
+		loadingIndicator.retarget(nil)
 		buttonsLayer.animate("opacity", to: Float(0), duration: 0.035, key: "peekFade")
 
 		let runExit: @MainActor (NSImage?) -> Void = { webSnap in
@@ -438,6 +443,7 @@ final class PeekOverlayController: NSViewController {
 	private func finishCleanup() {
 		phase = .cleanedUp
 		clearMorph()
+		loadingIndicator.retarget(nil)
 		pageOverlay.retarget(nil)
 		setBackgroundDimmed(false)
 		view.removeFromSuperview()
@@ -519,8 +525,7 @@ final class PeekOverlayController: NSViewController {
 		cardView.mountWebViewport(webView, findBar: findBar, pageOverlay: pageOverlay)
 		pageOverlay.applyPalette(palette)
 		pageOverlay.retarget(webView)
-		progressBar.setColor(palette.accent)
-		progressBar.install(along: .top, of: cardView)
+		loadingIndicator.applyPalette(palette)
 
 		shadowHost.applyDropShadow(alpha: 0.48, radius: 28, offset: NSSize(width: 0, height: -10))
 		shadowHost.addSubview(cardView)
@@ -530,7 +535,7 @@ final class PeekOverlayController: NSViewController {
 		floatingButtons.addArrangedSubview(makeFloatingButton(symbol: "xmark", tooltip: "Close (⌘W)") { [weak self] in self?.requestDismiss(animated: true) })
 		floatingButtons.addArrangedSubview(makeFloatingButton(symbol: "arrow.up.left.and.arrow.down.right", tooltip: "Expand (⌘O)") { [weak self] in self?.expandToTab() })
 
-		backdropView.addSubviews(shadowHost, floatingButtons)
+		backdropView.addSubviews(shadowHost, floatingButtons, loadingIndicator)
 		shadowHost.snp.makeConstraints {
 			$0.centerX.equalToSuperview()
 			$0.top.bottom.equalToSuperview().inset(12)
@@ -541,6 +546,10 @@ final class PeekOverlayController: NSViewController {
 		floatingButtons.snp.makeConstraints {
 			$0.leading.equalTo(shadowHost.snp.trailing).offset(12)
 			$0.top.equalTo(shadowHost.snp.top).offset(8)
+		}
+		loadingIndicator.snp.makeConstraints {
+			$0.centerX.equalTo(shadowHost)
+			$0.centerY.equalTo(backdropView.snp.top).offset(6)
 		}
 	}
 

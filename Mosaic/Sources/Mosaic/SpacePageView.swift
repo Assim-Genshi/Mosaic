@@ -23,7 +23,12 @@ private final class SidebarScrollView: NSScrollView {
 }
 
 @MainActor
-private final class FullWidthOutlineView: NSOutlineView {
+private final class FlippedView: NSView {
+	override var isFlipped: Bool { true }
+}
+
+@MainActor
+final class FullWidthOutlineView: NSOutlineView {
 	var contextMenuProvider: ((Int) -> NSMenu?)?
 
 	override func frameOfOutlineCell(atRow _: Int) -> NSRect {
@@ -66,15 +71,27 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 	private let spaceHeaderLabel = NSTextField(labelWithString: "")
 	private let spaceMenuButton = HoverIconButton(cornerRadius: 6)
 	private let scrollView = SidebarScrollView()
-	private let outlineView = FullWidthOutlineView()
+	let outlineView = FullWidthOutlineView()
 
 	enum SelectionOverride: Equatable { case live, frozen(UUID?) }
 
+	private enum ToggleTransition {
+		case pinnedSection(collapsing: Bool)
+		case folder(collapsing: Bool)
+
+		var isCollapsing: Bool {
+			switch self {
+				case let .pinnedSection(c), let .folder(c): c
+			}
+		}
+	}
+
 	private struct OutlineStructure: Equatable {
 		let spaceID: UUID
+		let isPinnedExpanded: Bool
 		let rootKinds: [SidebarNode.Kind]
 		let childKinds: [UUID: [SidebarNode.Kind]]
-		let expandedFolders: [UUID: Bool]
+		let folderStates: [UUID: Bool]
 	}
 
 	private var rootNodes: [SidebarNode] = []
@@ -88,6 +105,8 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 	private var selectionOverride: SelectionOverride = .live
 	private var renderedActiveTabID: UUID?
 	private var renderedTintHex = ""
+	private var animationGeneration = 0
+	private var activeAnimationCleanup: (() -> Void)?
 	var isDirty = false
 
 	private var isTransitioning: Bool {
@@ -160,6 +179,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 	}
 
 	func beginTransition(activeTabID: UUID?) {
+		clearActiveAnimation()
 		selectionOverride = .frozen(activeTabID)
 	}
 
@@ -275,33 +295,45 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		contentTopConstraint?.update(offset: contentTopOffset)
 	}
 
-	func reloadOutline(for space: Space? = nil) {
+	func reloadOutline(for space: Space? = nil, animated: Bool = true) {
 		guard let space = resolveSpace(space) else { return }
 		renderedActiveTabID = effectiveActiveTabID
 		let activeAncestors: Set<UUID> = effectiveActiveTabID.flatMap { store.tabs[id: $0] }
 			.flatMap { $0.spaceID == space.id && $0.kind == .pinned ? Set(folderAncestors(of: $0.folderID)) : nil } ?? []
+		let oldStructure = lastOutlineStructure
 		let structure = buildOutlineNodes(for: space.id, activeAncestors: activeAncestors)
 		isReloadingOutline = true
-		if lastOutlineStructure != structure {
+		defer { isReloadingOutline = false }
+
+		if oldStructure != structure {
 			lastOutlineStructure = structure
-			outlineView.reloadData()
-			func syncExpansion(_ nodes: [SidebarNode]) {
-				for node in nodes {
-					guard case let .folder(id) = node.kind else { continue }
-					if structure.expandedFolders[id] == true {
-						outlineView.expandItem(node)
-						if let children = folderChildNodes[id] {
-							syncExpansion(children)
-						}
-					} else {
-						outlineView.collapseItem(node)
+			clearActiveAnimation()
+			let canAnimate = animated && !isTransitioning && window?.isVisible == true && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+			let transition = canAnimate ? detectTransition(from: oldStructure, to: structure) : nil
+
+			var oldRects: [SidebarNode.Kind: NSRect] = [:]
+			var oldIcons: [SidebarNode.Kind: (view: NSImageView, frame: NSRect)] = [:]
+			if let transition {
+				for row in 0..<outlineView.numberOfRows {
+					guard let node = outlineView.item(atRow: row) as? SidebarNode else { continue }
+					oldRects[node.kind] = outlineView.rect(ofRow: row)
+					if transition.isCollapsing,
+					   let icon = (outlineView.view(atColumn: 0, row: row, makeIfNecessary: false) as? HoverTableCellView)?.collapseIconView {
+						oldIcons[node.kind] = (icon, icon.convert(icon.bounds, to: outlineView))
 					}
 				}
 			}
-			syncExpansion(rootNodes)
+
+			outlineView.reloadData()
+			syncExpansion(in: rootNodes)
+			if let transition {
+				outlineView.layoutSubtreeIfNeeded()
+				animateToggle(transition, oldRects: oldRects, oldIcons: oldIcons)
+			}
 		} else {
 			refreshVisibleCells()
 		}
+
 		if let activeID = effectiveActiveTabID, let row = outlineRow(forTabID: activeID) {
 			if outlineView.selectedRow != row {
 				outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
@@ -309,7 +341,172 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		} else if outlineView.selectedRow >= 0 {
 			outlineView.deselectAll(nil)
 		}
-		isReloadingOutline = false
+	}
+
+	private func clearActiveAnimation() {
+		animationGeneration &+= 1
+		let cleanup = activeAnimationCleanup
+		activeAnimationCleanup = nil
+		cleanup?()
+	}
+
+	private func syncExpansion(in nodes: [SidebarNode]) {
+		for node in nodes {
+			guard case let .folder(id) = node.kind else { continue }
+			if let children = folderChildNodes[id], !children.isEmpty {
+				outlineView.expandItem(node)
+				syncExpansion(in: children)
+			} else {
+				outlineView.collapseItem(node)
+			}
+		}
+	}
+
+	private func detectTransition(from old: OutlineStructure?, to new: OutlineStructure) -> ToggleTransition? {
+		guard let old, old.spaceID == new.spaceID else { return nil }
+		if old.isPinnedExpanded != new.isPinnedExpanded {
+			let isToday: (SidebarNode.Kind) -> Bool = { $0 == .divider || $0 == .newTabButton }
+			let tail: ([SidebarNode.Kind]) -> [SidebarNode.Kind] = { kinds in
+				kinds.firstIndex(where: isToday).map { Array(kinds[$0...]) } ?? []
+			}
+			return tail(old.rootKinds) == tail(new.rootKinds) ? .pinnedSection(collapsing: !new.isPinnedExpanded) : nil
+		}
+		let toggled = new.folderStates.compactMap { id, expanded in
+			old.folderStates[id].flatMap { $0 != expanded ? !expanded : nil }
+		}
+		guard toggled.count == 1, old.rootKinds == new.rootKinds else { return nil }
+		return .folder(collapsing: toggled[0])
+	}
+
+	private func animateToggle(
+		_ transition: ToggleTransition,
+		oldRects: [SidebarNode.Kind: NSRect],
+		oldIcons: [SidebarNode.Kind: (view: NSImageView, frame: NSRect)]
+	) {
+		let timing = CAMediaTimingFunction(name: .default)
+		let (duration, isCollapsing, isPinned): (CFTimeInterval, Bool, Bool) = switch transition {
+			case let .pinnedSection(c): (0.125, c, true)
+			case let .folder(c): (0.24, c, false)
+		}
+
+		let newRows: [(row: Int, kind: SidebarNode.Kind, rect: NSRect)] = (0..<outlineView.numberOfRows).compactMap { row in
+			(outlineView.item(atRow: row) as? SidebarNode).map { (row, $0.kind, outlineView.rect(ofRow: row)) }
+		}
+		let newKinds = Set(newRows.map(\.kind))
+		let removedRects = oldRects.filter { !newKinds.contains($0.key) }
+		let insertedRows = newRows.filter { oldRects[$0.kind] == nil }
+		guard !removedRects.isEmpty || !insertedRows.isEmpty else { return }
+
+		let visibleRect = outlineView.visibleRect
+		var animatedLayers: [CALayer] = []
+		var collapseOverlay: NSView?
+		func rowLayer(at row: Int) -> CALayer? {
+			guard let rv = outlineView.rowView(atRow: row, makeIfNecessary: true) else { return nil }
+			rv.wantsLayer = true
+			return rv.layer
+		}
+
+		animationGeneration &+= 1
+		let gen = animationGeneration
+		CATransaction.begin()
+		CATransaction.setCompletionBlock { [weak self] in
+			MainActor.assumeIsolated {
+				guard let self, self.animationGeneration == gen else { return }
+				self.clearActiveAnimation()
+			}
+		}
+
+		// 1. Surviving rows glide from oldY → newY.
+		for entry in newRows {
+			guard let oldRect = oldRects[entry.kind], abs(oldRect.minY - entry.rect.minY) > 0.5,
+			      entry.rect.intersects(visibleRect) || oldRect.intersects(visibleRect),
+			      let layer = rowLayer(at: entry.row) else { continue }
+			layer.animate("transform.translation.y", from: oldRect.minY - entry.rect.minY, to: CGFloat(0), duration: duration, timing: timing, key: "outlineSlide")
+			animatedLayers.append(layer)
+		}
+
+		// 2. Inserted rows: pinned section fades in place; folders pull down from a top-clipped drawer.
+		if !insertedRows.isEmpty {
+			let originY = insertedRows[0].rect.minY
+			let width = outlineView.bounds.width
+			var runHeight: [Int: CGFloat] = [:]
+			if !isPinned {
+				var cumulative: CGFloat = 0, runStart = 0
+				for i in insertedRows.indices {
+					cumulative += insertedRows[i].rect.height
+					if i + 1 == insertedRows.count || insertedRows[i + 1].row != insertedRows[i].row + 1 {
+						for j in runStart...i { runHeight[insertedRows[j].row] = cumulative }
+						runStart = i + 1
+					}
+				}
+			}
+			for entry in insertedRows where entry.rect.intersects(visibleRect) {
+				guard let layer = rowLayer(at: entry.row) else { continue }
+				if isPinned {
+					layer.animate("opacity", from: Float(0), to: Float(1), duration: duration, timing: timing, key: "outlineFade")
+				} else {
+					let travelH = runHeight[entry.row] ?? entry.rect.height
+					let localY = entry.rect.minY - originY
+					layer.animate("transform.translation.y", from: -travelH, to: CGFloat(0), duration: duration, timing: timing, key: "outlineSlide")
+					let mask = CALayer()
+					mask.backgroundColor = NSColor.white.cgColor
+					mask.anchorPoint = .zero
+					mask.bounds = CGRect(x: 0, y: 0, width: width + 32, height: entry.rect.height + travelH)
+					mask.position = CGPoint(x: -16, y: -localY)
+					layer.mask = mask
+					mask.animate("position.y", from: travelH - localY, to: -localY, duration: duration, timing: timing, key: "outlineMask")
+				}
+				animatedLayers.append(layer)
+			}
+		}
+
+		// 3. Collapsing rows: titles vanish immediately; cloned icons slide straight upward into originY.
+		if isCollapsing, let originY = removedRects.values.map(\.minY).min(), let maxY = removedRects.values.map(\.maxY).max() {
+			let clipH = maxY - originY
+			let width = outlineView.bounds.width
+			let clipView = FlippedView(frame: CGRect(x: 0, y: originY, width: width, height: clipH))
+			clipView.wantsLayer = true
+			clipView.layer?.masksToBounds = true
+			clipView.layer?.zPosition = -1
+
+			let iconStack = FlippedView(frame: CGRect(x: 0, y: -clipH, width: width, height: clipH))
+			iconStack.wantsLayer = true
+			for kind in removedRects.keys {
+				guard let (src, frame) = oldIcons[kind] else { continue }
+				let copy = NSImageView(frame: frame.offsetBy(dx: 0, dy: -originY))
+				copy.wantsLayer = true
+				copy.image = src.image
+				copy.symbolConfiguration = src.symbolConfiguration
+				copy.contentTintColor = src.contentTintColor
+				copy.imageScaling = src.imageScaling
+				if let r = src.layer?.cornerRadius, r > 0 {
+					copy.styleRounded(radius: r, clips: src.layer?.masksToBounds ?? true)
+				}
+				iconStack.addSubview(copy)
+			}
+			clipView.addSubview(iconStack)
+			outlineView.addSubview(clipView)
+			collapseOverlay = clipView
+
+			iconStack.layer?.animate("transform.translation.y", from: clipH, to: CGFloat(0), duration: duration, timing: timing, key: "drawerSlide")
+			if isPinned {
+				iconStack.alphaValue = 0
+				iconStack.layer?.animate("opacity", from: Float(1), to: Float(0), duration: duration, timing: timing, key: "drawerFade")
+			}
+		}
+
+		activeAnimationCleanup = {
+			CATransaction.withoutAnimation {
+				for layer in animatedLayers {
+					layer.removeAnimation(forKey: "outlineSlide")
+					layer.removeAnimation(forKey: "outlineFade")
+					layer.mask?.removeAllAnimations()
+					layer.mask = nil
+				}
+				collapseOverlay?.removeFromSuperview()
+			}
+		}
+		CATransaction.commit()
 	}
 
 	private func configureCell(_ cell: NSView, for kind: SidebarNode.Kind, activeID: UUID?, peeks: [UUID: ActivePeekIndicator]) {
@@ -382,14 +579,13 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 
 	private func buildOutlineNodes(for spaceID: UUID, activeAncestors: Set<UUID>) -> OutlineStructure {
 		var roots: [SidebarNode] = [], children: [UUID: [SidebarNode]] = [:], activeKinds: Set<SidebarNode.Kind> = []
-		var childKinds: [UUID: [SidebarNode.Kind]] = [:], expandedFolders: [UUID: Bool] = [:]
+		var childKinds: [UUID: [SidebarNode.Kind]] = [:], folderStates: [UUID: Bool] = [:]
 		func node(_ kind: SidebarNode.Kind) -> SidebarNode {
 			activeKinds.insert(kind)
 			return nodeCache[kind] ?? { let n = SidebarNode(kind); nodeCache[kind] = n; return n }()
 		}
 		func populateFolder(_ folder: Folder) {
-			let expanded = folder.isExpanded || activeAncestors.contains(folder.id)
-			expandedFolders[folder.id] = expanded
+			folderStates[folder.id] = folder.isExpanded
 			guard folder.isExpanded else {
 				let list = (activeAncestors.contains(folder.id) ? effectiveActiveTabID : nil).map { [node(.tab($0))] } ?? []
 				children[folder.id] = list
@@ -406,7 +602,8 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 			children[folder.id] = list
 			childKinds[folder.id] = list.map(\.kind)
 		}
-		if store.spaces[id: spaceID]?.isPinnedExpanded == false {
+		let isPinnedExpanded = store.spaces[id: spaceID]?.isPinnedExpanded != false
+		if !isPinnedExpanded {
 			if let id = effectiveActiveTabID, let tab = store.tabs[id: id], tab.spaceID == spaceID, tab.kind == .pinned {
 				roots.append(node(.tab(id)))
 			}
@@ -428,7 +625,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		nodeCache = nodeCache.filter { activeKinds.contains($0.key) }
 		rootNodes = roots
 		folderChildNodes = children
-		return OutlineStructure(spaceID: spaceID, rootKinds: roots.map(\.kind), childKinds: childKinds, expandedFolders: expandedFolders)
+		return OutlineStructure(spaceID: spaceID, isPinnedExpanded: isPinnedExpanded, rootKinds: roots.map(\.kind), childKinds: childKinds, folderStates: folderStates)
 	}
 
 	// MARK: - View Setup
@@ -546,7 +743,10 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		switch node.kind {
 			case .divider: return false
 			case .newTabButton: sidebar?.host?.presentCommandPalette(mode: .newTab); return false
-			case let .folder(id): store.setFolderExpanded(id, isExpanded: !(store.folders[id: id]?.isExpanded ?? true)); return false
+			case let .folder(id):
+				store.setFolderExpanded(id, isExpanded: !(store.folders[id: id]?.isExpanded ?? true))
+				reloadOutline()
+				return false
 			case .tab: return true
 		}
 	}

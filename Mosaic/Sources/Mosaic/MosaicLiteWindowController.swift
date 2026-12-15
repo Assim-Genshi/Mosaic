@@ -8,6 +8,10 @@ import SwiftNavigation
 final class MosaicLiteWindowController: AuxiliaryBrowserWindowController, NSPopoverDelegate {
 	private static let barHeight: CGFloat = 32
 	private static let barInset: CGFloat = 10
+	private static let toolbarSpring = Spring(response: 0.4, dampingRatio: 0.5)
+	private static let toolbarOpacityDuration: CFTimeInterval = 0.2
+	private static let urlLoadingShiftUp: CGFloat = -4
+	private static let indicatorLoadingShiftDown: CGFloat = 8
 
 	private let store: BrowserStore
 	private let initialURL: URL?
@@ -40,6 +44,9 @@ final class MosaicLiteWindowController: AuxiliaryBrowserWindowController, NSPopo
 	private var needsInitialCommandBar = false
 	private var activePopover: (popover: NSPopover, kind: ActivePopoverKind)?
 	private var topBarAligner = TrafficLightBarAligner(initialTop: 10, initialLeading: 92)
+	private var addressLabelCenterYConstraint: Constraint?
+	private var loadingIndicatorCenterYConstraint: Constraint?
+	private var isToolbarLoading = false
 
 	private let backButton = HoverIconButton(cornerRadius: 8)
 	private let addressPill = ClickableView()
@@ -116,15 +123,21 @@ final class MosaicLiteWindowController: AuxiliaryBrowserWindowController, NSPopo
 
 		addressBarLabel.onStatusClick = { [weak self] in self?.toggleTranslationPopover() }
 
-		addressPill.addSubviews(addressBarLabel, trailingIconsStack)
+		addressPill.addSubviews(addressBarLabel, loadingIndicator, trailingIconsStack)
 		trailingIconsStack.snp.makeConstraints { $0.trailing.equalToSuperview().inset(4); $0.centerY.equalToSuperview() }
 		addressBarLabel.snp.makeConstraints {
-			$0.top.bottom.equalToSuperview()
+			$0.height.equalToSuperview()
+			addressLabelCenterYConstraint = $0.centerY.equalToSuperview().constraint
 			$0.leading.greaterThanOrEqualToSuperview().offset(10)
 			$0.trailing.lessThanOrEqualTo(trailingIconsStack.snp.leading).offset(-8)
 			$0.centerX.equalToSuperview().priority(.low)
 		}
-		progressBar.install(of: addressPill)
+		loadingIndicator.alphaValue = 0
+		loadingIndicator.onActiveChanged = { [weak self] in self?.setToolbarLoading($0) }
+		loadingIndicator.snp.makeConstraints {
+			$0.centerX.equalTo(addressBarLabel)
+			loadingIndicatorCenterYConstraint = $0.centerY.equalToSuperview().constraint
+		}
 
 		openSplitPill.styleRounded(radius: 8, borderWidth: 0.5, clips: true)
 		openSplitPill.setContentHuggingPriority(.required, for: .horizontal)
@@ -188,7 +201,35 @@ final class MosaicLiteWindowController: AuxiliaryBrowserWindowController, NSPopo
 				self?.backButton.isEnabled = view.canGoBack
 				self?.backButton.isHidden = !view.canGoBack
 			},
-		] + progressBar.bind(to: webView)
+		]
+	}
+
+	private func setToolbarLoading(_ active: Bool) {
+		guard isToolbarLoading != active else { return }
+		isToolbarLoading = active
+		let items: [(view: NSView, constraint: Constraint?, offset: CGFloat)] = [
+			(addressBarLabel, addressLabelCenterYConstraint, active ? Self.urlLoadingShiftUp : 0),
+			(loadingIndicator, loadingIndicatorCenterYConstraint, active ? Self.indicatorLoadingShiftDown : 0),
+		]
+		let oldMidY = items.map { $0.view.frame.midY + (($0.view.layer?.presentation()?.value(forKeyPath: "transform.translation.y") as? CGFloat) ?? 0) }
+		for item in items {
+			item.constraint?.update(offset: item.offset)
+		}
+		addressPill.layoutSubtreeIfNeeded()
+
+		let targetAlpha: CGFloat = active ? 1 : 0
+		guard window?.isVisible == true, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+			loadingIndicator.alphaValue = targetAlpha
+			return
+		}
+		for (item, oldY) in zip(items, oldMidY) where abs(oldY - item.view.frame.midY) > 0.25 {
+			item.view.layer?.animateSpring("transform.translation.y", from: oldY - item.view.frame.midY, to: CGFloat(0), spring: Self.toolbarSpring, key: "liteToolbarSlide")
+		}
+		NSAnimationContext.runAnimationGroup { ctx in
+			ctx.duration = Self.toolbarOpacityDuration
+			ctx.timingFunction = .init(name: .easeOut)
+			loadingIndicator.animator().alphaValue = targetAlpha
+		}
 	}
 
 	private func alignTopBarToTrafficLights() {
@@ -216,7 +257,7 @@ final class MosaicLiteWindowController: AuxiliaryBrowserWindowController, NSPopo
 		let palette = space.palette
 		currentPalette = palette
 		applyWindowTheme(tint: palette.tint, accent: palette.accent)
-		progressBar.setColor(palette.accent)
+		loadingIndicator.applyPalette(palette)
 		for btn in [backButton, extensionsButton, copyButton, spaceMenuButton] {
 			btn.contentTintColor = palette.secondaryText
 			btn.hoverFill = palette.hoverFill

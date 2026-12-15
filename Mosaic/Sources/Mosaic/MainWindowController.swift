@@ -104,6 +104,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 
 	private let contentHost = NSView()
 	let webHost = NSView()
+	private let loadingIndicator = LoadingIndicatorView()
 	private lazy var mcpHandoffBanner: NSHostingView<MCPHandoffBannerView>? = mcpController.map {
 		let hosting = NSHostingView(rootView: MCPHandoffBannerView(store: store, handoffStore: $0.handoffStore))
 		hosting.sizingOptions = .intrinsicContentSize
@@ -231,6 +232,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 
 	func windowWillClose(_: Notification) {
 		tabSwitcher.cancel()
+		loadingIndicator.retarget(nil)
 		sidebarLayout.cancelAnimationIfNeeded()
 		dismissCommandPalette(restoreFocus: false)
 		dismissCopiedURLToast()
@@ -250,6 +252,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		isStarted = false
 		observationTokens.forEach { $0.cancel() }
 		observationTokens.removeAll()
+		loadingIndicator.retarget(nil)
 		dismissAllPeeksImmediately()
 		tabSwitcher.cancel()
 		(window as? MosaicWindow)?.onInterceptEvent = nil
@@ -327,12 +330,16 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		}
 
 		extensionSidebarPanel.onClose = { [weak self] in self?.closeExtensionSidebar() }
-		contentHost.addSubviews(viewportView, extensionSidebarPanel)
+		contentHost.addSubviews(viewportView, extensionSidebarPanel, loadingIndicator)
 		viewportView.snp.makeConstraints { $0.leading.equalToSuperview(); $0.top.bottom.equalToSuperview().inset(SidebarContainerController.viewportBezel) }
 		extensionSidebarPanel.snp.makeConstraints {
 			extensionSidebarWidthConstraint = $0.width.equalTo(0).constraint
 			extensionSidebarLeadingConstraint = $0.leading.equalTo(viewportView.snp.trailing).constraint
 			$0.trailing.top.bottom.equalToSuperview().inset(SidebarContainerController.viewportBezel)
+		}
+		loadingIndicator.snp.makeConstraints {
+			$0.centerX.equalTo(viewportView)
+			$0.centerY.equalTo(contentHost.snp.top).offset(SidebarContainerController.viewportBezel / 2)
 		}
 
 		sidebarLayout.preventsHoverCollapse = { [weak self] in self?.sidebarController.preventsHoverSidebarCollapse ?? false }
@@ -455,7 +462,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 				self.dismissingPeeks.append(current)
 			}
 			if sourceTabID == (self.store.activeTabID ?? self.displayedTabID) {
-				self.sidebarController.bindToolbar(to: self.activeTargetWebView)
+				self.syncActiveToolbarAndLoading()
 			}
 		}
 		peek.onExpand = { [weak self, weak peek] handoff in detach(peek, false); self?.promoteWebView(handoff) }
@@ -473,7 +480,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		}
 		peeksByTab[sourceTabID] = peek
 		if sourceTabID == (store.activeTabID ?? displayedTabID) {
-			sidebarController.bindToolbar(to: activeTargetWebView)
+			syncActiveToolbarAndLoading()
 		}
 		peek.present(in: contentHost, backgroundViewport: viewportView, from: pool.webView(for: sourceTabID), atScreenPoint: originScreenPoint)
 		if let window {
@@ -621,7 +628,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 
 		guard let tabID, let tab = store.tabs[id: tabID] else {
 			syncViewportBackgroundColor()
-			sidebarController.bindToolbar(to: nil)
+			syncActiveToolbarAndLoading(forceNilToolbar: true)
 			pageOverlay.retarget(nil)
 			findBar.retarget(nil)
 			window?.title = formattedWindowTitle(nil)
@@ -646,7 +653,13 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		extensionManager?.notifyTabActivated(tab.id, previousTabID: previousTabID == tab.id ? nil : previousTabID, profileID: tab.profileID)
 		updateHandoff()
 		peeksByTab[tabID]?.setParked(false)
-		sidebarController.bindToolbar(to: activeTargetWebView)
+		syncActiveToolbarAndLoading()
+	}
+
+	private func syncActiveToolbarAndLoading(forceNilToolbar: Bool = false) {
+		sidebarController.bindToolbar(to: forceNilToolbar ? nil : activeTargetWebView)
+		// Peek has its own loading indicator centered above its card; hide the main bezel indicator while Peek is open.
+		loadingIndicator.retarget((forceNilToolbar || activePeek != nil) ? nil : activeWebView)
 	}
 
 	func loadURL(_ url: URL, in tabID: UUID, ensureLoaded: Bool = false) {
@@ -880,6 +893,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 
 	private func applySpaceThemeChrome(for space: Space, animatedDuration: CFTimeInterval = 0) {
 		let p = space.palette
+		loadingIndicator.applyPalette(p)
 		applyWindowTheme(tint: p.tint, accent: p.accent, extraBackgrounds: activeSidebarBackgrounds, animatedDuration: animatedDuration)
 	}
 

@@ -26,6 +26,7 @@ enum CoreSuite {
 	.dependencies {
 		$0.uuid = .init { UUID() }
 		$0.date = .constant(testBaseDate)
+		$0.continuousClock = ContinuousClock()
 		try $0.bootstrapDatabase()
 	}
 )
