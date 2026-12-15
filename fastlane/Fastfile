@@ -1,0 +1,46 @@
+platform :mac do
+  desc "Run macOS tests"
+  lane :tests do
+    sh("swift", "test", "--package-path", "../Mosaic")
+  end
+
+  desc "Build, sign, and notarize Mosaic.app"
+  lane :build do
+    setup_ci
+
+    sync_code_signing(readonly: true, type: "developer_id", platform: "macos")
+    api_key = app_store_connect_api_key
+
+    xcargs = [
+      "-skipMacroValidation",
+      "CURRENT_PROJECT_VERSION=#{ENV['GITHUB_RUN_NUMBER'] || 1}"
+    ]
+    version = ENV['MARKETING_VERSION'].to_s.strip.sub(/\Av/i, "")
+    xcargs << "MARKETING_VERSION=#{version}" unless version.empty?
+
+    build_app(
+      workspace: "MosaicWorkspace.xcworkspace",
+      sdk: "macosx",
+      scheme: "Mosaic Release",
+      configuration: "Release",
+      export_method: "developer-id",
+      skip_profile_detection: true,
+      output_directory: "build",
+      xcargs: xcargs.join(" ")
+    )
+
+    app_path = File.expand_path("../build/Mosaic.app", __dir__)
+    notarize(
+      package: app_path,
+      api_key: api_key,
+      print_log: true
+    )
+    File.delete("#{app_path}.zip") if File.exist?("#{app_path}.zip")
+  end
+end
+
+desc "Generate profiles and certificates"
+lane :generate_profiles_and_certificates do
+  sync_code_signing(type: "development", readonly: false, platform: "macos")
+  sync_code_signing(type: "developer_id", readonly: false, platform: "macos")
+end

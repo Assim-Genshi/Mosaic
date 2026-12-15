@@ -1,0 +1,467 @@
+import AppKit
+import SnapKit
+import SwiftUI
+
+extension TabRecord {
+	var audioSymbolName: String {
+		isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill"
+	}
+}
+
+@MainActor
+final class PeekBadgeView: NSView {
+	private let iconView = NSImageView()
+
+	init(iconSize: CGFloat, iconRadius: CGFloat, fill: NSColor? = nil, shadowed: Bool = false) {
+		super.init(frame: .zero)
+		styleRounded(radius: 6, fill: fill)
+		if shadowed {
+			applyDropShadow(alpha: 0.35, radius: 4, offset: NSSize(width: 0, height: -1))
+		}
+		isHidden = true
+		iconView.imageScaling = .scaleProportionallyDown
+		iconView.styleRounded(radius: iconRadius, clips: true)
+		addSubview(iconView)
+		snp.makeConstraints { $0.size.equalTo(22) }
+		iconView.snp.makeConstraints { $0.center.equalToSuperview(); $0.size.equalTo(iconSize) }
+	}
+
+	@available(*, unavailable)
+	required init?(coder _: NSCoder) {
+		fatalError("init(coder:) is unavailable")
+	}
+
+	func configure(indicator: ActivePeekIndicator?, fallbackTint: NSColor, background: NSColor? = nil) {
+		isHidden = indicator == nil
+		guard let indicator else { return }
+		if let background {
+			layer?.backgroundColor = background.cgColor
+		}
+		if let icon = indicator.favicon {
+			iconView.image = icon; iconView.contentTintColor = nil
+		} else {
+			iconView.image = NSImage(systemSymbolName: "globe", accessibilityDescription: "Peek")
+			iconView.contentTintColor = fallbackTint
+		}
+	}
+}
+
+@MainActor
+class HoverTableCellView: NSTableCellView {
+	private(set) var isHovered = false
+
+	override init(frame frameRect: NSRect) {
+		super.init(frame: frameRect)
+		installHoverTracking()
+	}
+
+	@available(*, unavailable)
+	required init?(coder _: NSCoder) {
+		fatalError("init(coder:) is unavailable")
+	}
+
+	func hoverDidChange() {}
+	override func prepareForReuse() {
+		super.prepareForReuse(); isHovered = false; hoverDidChange()
+	}
+
+	override func mouseEntered(with _: NSEvent) {
+		isHovered = true; hoverDidChange()
+	}
+
+	override func mouseExited(with _: NSEvent) {
+		isHovered = false; hoverDidChange()
+	}
+}
+
+@MainActor
+final class SidebarTabCellView: HoverTableCellView {
+	static let identifier = NSUserInterfaceItemIdentifier("SidebarTabCellView")
+
+	var onClose: ((Bool) -> Void)?
+	var onResetPinned: (() -> Void)?
+	var onToggleMute: (() -> Void)?
+
+	private let resetCap = ClickableView()
+	private let iconView = NSImageView()
+	private let slashLabel = NSTextField(labelWithString: "/")
+	private let titleLabel = NSTextField(labelWithString: "")
+	private let fadeMask = CAGradientLayer.makeTrailingFadeMask()
+	private let audioButton = HoverIconButton(cornerRadius: 6)
+	private let portContainer = NSView()
+	private let portLabel = NSTextField(labelWithString: "")
+	private let closeButton = HoverIconButton(cornerRadius: 6)
+	private let peekBadge = PeekBadgeView(iconSize: 14, iconRadius: 3)
+	private let trailingStack = NSStackView.make(.horizontal, spacing: 2)
+	private let statusDot = NSView()
+	private var titleLeadingConstraint: Constraint?
+	private var isSelectedRow = false
+	private var isDriftedPinned = false
+	private var sleepsPinnedOnClose = false
+	private var portLabelText: String?
+	private var palette: SpacePalette = .defaultGraphite
+	private var lastFadeKey: (title: String, selected: Bool, width: CGFloat)?
+
+	var displayedPortLabel: String? {
+		portContainer.isHidden ? nil : portLabel.stringValue
+	}
+
+	override init(frame frameRect: NSRect) {
+		super.init(frame: frameRect)
+		styleRounded(radius: 9)
+		applyDropShadow(alpha: 0.18, radius: 3, offset: NSSize(width: 0, height: -1))
+		layer?.shadowOpacity = 0
+
+		iconView.imageScaling = .scaleProportionallyDown
+		iconView.styleRounded(radius: 4, clips: true)
+		slashLabel.configureLabel(size: 13.5)
+		slashLabel.alignment = .center
+		slashLabel.isHidden = true
+		titleLabel.configureLabel(size: 13.5, weight: .medium, lineBreak: .byClipping, compressible: true)
+		titleLabel.maximumNumberOfLines = 1
+		titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+		titleLabel.wantsLayer = true
+		statusDot.styleRounded(radius: 2.5, continuous: false)
+
+		resetCap.isEnabled = false
+		resetCap.styleRounded(radius: 8.5)
+		resetCap.layer?.maskedCorners = [.layerMinXMinYCorner, .layerMinXMaxYCorner]
+		resetCap.onClick = { [weak self] in self?.onResetPinned?() }
+		resetCap.onHoverChanged = { [weak self] _ in self?.updateHighlight() }
+		resetCap.onPressChanged = { [weak self] _ in self?.updateHighlight() }
+		resetCap.addSubviews(iconView, statusDot)
+
+		audioButton.configureIcon(pointSize: 10.5, size: 22) { [weak self] in self?.onToggleMute?() }
+		portLabel.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
+		portLabel.lineBreakMode = .byClipping
+		portLabel.maximumNumberOfLines = 1
+		portLabel.usesSingleLineMode = true
+		portLabel.setContentHuggingPriority(.required, for: .horizontal)
+		portLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+		portContainer.setContentHuggingPriority(.required, for: .horizontal)
+		portContainer.setContentCompressionResistancePriority(.required, for: .horizontal)
+		portContainer.addSubview(portLabel)
+		portLabel.snp.makeConstraints { $0.leading.equalToSuperview().offset(4); $0.trailing.equalToSuperview().inset(5); $0.top.bottom.equalToSuperview() }
+		portContainer.isHidden = true
+		closeButton.configureIcon(symbol: "xmark", pointSize: 10, weight: .semibold, size: 22) { [weak self] in
+			guard let self else { return }
+			self.onClose?(!self.sleepsPinnedOnClose)
+		}
+		closeButton.isHidden = true
+		trailingStack.setHuggingPriority(.required, for: .horizontal)
+		trailingStack.setContentCompressionResistancePriority(.required, for: .horizontal)
+		for v: NSView in [audioButton, portContainer, closeButton, peekBadge] {
+			trailingStack.addArrangedSubview(v)
+		}
+
+		addSubviews(slashLabel, resetCap, titleLabel, trailingStack)
+		resetCap.snp.makeConstraints { $0.leading.top.bottom.equalToSuperview().inset(0.5); $0.width.equalTo(35.5) }
+		iconView.snp.makeConstraints { $0.leading.equalTo(self).offset(10); $0.centerY.equalToSuperview(); $0.size.equalTo(16) }
+		statusDot.snp.makeConstraints { $0.trailing.equalTo(iconView).offset(2); $0.bottom.equalTo(iconView).offset(1); $0.size.equalTo(5) }
+		slashLabel.snp.makeConstraints { $0.centerX.equalTo(resetCap.snp.trailing); $0.centerY.equalToSuperview() }
+		titleLabel.snp.makeConstraints {
+			titleLeadingConstraint = $0.leading.equalTo(iconView.snp.trailing).offset(11).constraint
+			$0.centerY.equalToSuperview()
+			$0.trailing.equalTo(trailingStack.snp.leading).offset(-4)
+		}
+		trailingStack.snp.makeConstraints { $0.trailing.equalToSuperview().inset(6); $0.centerY.equalToSuperview() }
+	}
+
+	override func layout() {
+		super.layout()
+		updateTitleFadeIfNeeded()
+		if isSelectedRow {
+			updateRoundedShadowPath(radius: 9)
+		}
+	}
+
+	private func updateTitleFadeIfNeeded() {
+		let key = (titleLabel.stringValue, isSelectedRow, titleLabel.bounds.width)
+		if let last = lastFadeKey, last == key {
+			return
+		}
+		lastFadeKey = key
+		titleLabel.updateTrailingFade(mask: fadeMask)
+	}
+
+	func configure(tab: TabRecord, runtime: TabRuntimeState, isSelected: Bool, palette: SpacePalette, isPrivate: Bool = false, peekIndicator: ActivePeekIndicator? = nil) {
+		self.palette = palette
+		isSelectedRow = isSelected
+		isDriftedPinned = tab.isPinnedURLDrifted
+		resetCap.isEnabled = isDriftedPinned
+		resetCap.toolTip = isDriftedPinned ? tab.pinnedURL.map { "Return to \($0)" } : nil
+		slashLabel.textColor = palette.primaryText.withAlphaComponent(0.36)
+		titleLeadingConstraint?.update(offset: isDriftedPinned ? 20 : 11)
+
+		titleLabel.stringValue = tab.displayTitle
+		titleLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
+		titleLabel.textColor = isSelected ? palette.primaryText : palette.primaryText.withAlphaComponent(0.84)
+		portLabelText = tab.localhostPortLabel
+		portLabel.stringValue = portLabelText ?? ""
+		portLabel.textColor = palette.overlay(dark: 0.46, light: 0.44)
+		toolTip = "\(tab.displayTitle)\n\(tab.url)"
+
+		if let favicon = FaviconCache.shared.cachedImage(for: tab, isPrivate: isPrivate) {
+			iconView.image = favicon; iconView.contentTintColor = nil
+		} else {
+			iconView.image = NSImage(systemSymbolName: "globe", accessibilityDescription: nil)
+			iconView.contentTintColor = palette.secondaryText
+		}
+
+		let dotColor: NSColor? = !runtime.isProcessResponsive ? .systemOrange : (runtime.hasActiveMediaCapture ? .systemRed : nil)
+		statusDot.isHidden = dotColor == nil
+		statusDot.layer?.backgroundColor = dotColor?.cgColor
+
+		let showAudio = runtime.isAudioPlaying || tab.isMuted
+		audioButton.isHidden = !showAudio
+		if showAudio {
+			audioButton.image = NSImage(systemSymbolName: tab.audioSymbolName, accessibilityDescription: "Audio")
+			audioButton.contentTintColor = palette.primaryText
+		}
+
+		let isPeeking = peekIndicator != nil
+		peekBadge.configure(indicator: peekIndicator, fallbackTint: palette.secondaryText, background: palette.pillHoverFill)
+		sleepsPinnedOnClose = tab.kind == .pinned && (isPeeking || isSelected || isDriftedPinned || runtime.sleepState.isLive)
+		closeButton.image = NSImage(
+			systemSymbolName: sleepsPinnedOnClose ? "minus" : "xmark",
+			accessibilityDescription: sleepsPinnedOnClose
+				? (isPeeking ? "Close Peek and Sleep Pinned Tab" : "Sleep Pinned Tab")
+				: (isPeeking ? "Close Tab and Peek" : (tab.kind == .pinned ? "Archive Pinned Tab" : "Close"))
+		)
+		closeButton.contentTintColor = palette.secondaryText
+		audioButton.hoverFill = palette.hoverFill
+		closeButton.hoverFill = palette.hoverFill
+		updateHighlight()
+		updateTitleFadeIfNeeded()
+	}
+
+	private func updateHighlight() {
+		let showReset = isDriftedPinned && resetCap.isHovered
+		slashLabel.isHidden = !isDriftedPinned || showReset
+		let capColor = resetCap.isPressed ? palette.overlay(dark: 0.18, light: 0.12) : palette.overlay(dark: 0.12, light: 0.08)
+		resetCap.layer?.backgroundColor = (showReset ? capColor : .clear).cgColor
+		closeButton.isHidden = !isHovered
+		portContainer.isHidden = portLabelText == nil || isHovered
+		layer?.backgroundColor = (isSelectedRow ? palette.selectedFill : (isHovered ? palette.hoverFill : .clear)).cgColor
+		layer?.borderWidth = isSelectedRow ? 0.5 : 0
+		layer?.borderColor = palette.overlay(dark: 0.18, light: 0.08).cgColor
+		layer?.shadowOpacity = isSelectedRow ? (palette.isDark ? 1 : 0.45) : 0
+		if isSelectedRow {
+			updateRoundedShadowPath(radius: 9)
+		}
+	}
+
+	override func prepareForReuse() {
+		onClose = nil; onResetPinned = nil; onToggleMute = nil
+		isDriftedPinned = false; sleepsPinnedOnClose = false; portLabelText = nil; lastFadeKey = nil
+		portLabel.stringValue = ""; portContainer.isHidden = true; peekBadge.isHidden = true; resetCap.isEnabled = false
+		resetCap.layer?.backgroundColor = NSColor.clear.cgColor
+		super.prepareForReuse()
+	}
+
+	override func hoverDidChange() {
+		updateHighlight()
+	}
+}
+
+@MainActor
+final class SidebarFolderCellView: HoverTableCellView {
+	static let identifier = NSUserInterfaceItemIdentifier("SidebarFolderCellView")
+
+	private let iconView = NSImageView()
+	private let nameLabel = NSTextField(labelWithString: "")
+	private var hoverFill: NSColor = .clear
+
+	override init(frame frameRect: NSRect) {
+		super.init(frame: frameRect)
+		styleRounded(radius: 9)
+		iconView.symbolConfiguration = .init(pointSize: 16.5, weight: .medium)
+		iconView.imageScaling = .scaleProportionallyDown
+		nameLabel.configureLabel(size: 13.5, weight: .semibold, lineBreak: .byTruncatingTail)
+		addSubviews(iconView, nameLabel)
+		iconView.snp.makeConstraints { $0.centerX.equalTo(snp.leading).offset(18); $0.centerY.equalToSuperview(); $0.size.equalTo(20) }
+		nameLabel.snp.makeConstraints { $0.leading.equalToSuperview().offset(37); $0.trailing.equalToSuperview().inset(8); $0.centerY.equalToSuperview() }
+	}
+
+	func configure(symbol: String, title: String, textColor: NSColor, iconColor: NSColor, hoverFill: NSColor = .clear, weight: NSFont.Weight = .semibold, iconPointSize: CGFloat = 16.5) {
+		self.hoverFill = hoverFill
+		iconView.symbolConfiguration = .init(pointSize: iconPointSize, weight: .medium)
+		iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+		iconView.contentTintColor = iconColor
+		nameLabel.font = .systemFont(ofSize: 13.5, weight: weight)
+		nameLabel.stringValue = title
+		nameLabel.textColor = textColor
+		hoverDidChange()
+	}
+
+	override func hoverDidChange() {
+		layer?.backgroundColor = (isHovered ? hoverFill : .clear).cgColor
+	}
+}
+
+@MainActor
+final class SidebarDividerCellView: HoverTableCellView {
+	static let identifier = NSUserInterfaceItemIdentifier("SidebarDividerCellView")
+
+	var onClear: (() -> Void)?
+	private let line = NSView()
+	private let clearButton = NSButton(title: "Clear", target: nil, action: nil)
+
+	override init(frame frameRect: NSRect) {
+		super.init(frame: frameRect)
+		line.wantsLayer = true
+		line.setContentHuggingPriority(.defaultLow, for: .horizontal)
+		line.snp.makeConstraints { $0.height.equalTo(1) }
+		clearButton.isBordered = false
+		clearButton.isHidden = true
+		clearButton.setContentHuggingPriority(.required, for: .horizontal)
+		clearButton.onAction { [weak self] in self?.onClear?() }
+		let row = NSStackView.make(.horizontal, spacing: 8, distribution: .fill, views: [line, clearButton])
+		addSubview(row)
+		row.snp.makeConstraints { $0.leading.trailing.equalToSuperview().inset(2); $0.centerY.equalToSuperview() }
+	}
+
+	func configure(palette: SpacePalette) {
+		line.layer?.backgroundColor = palette.hairline.cgColor
+		clearButton.attributedTitle = NSAttributedString(
+			string: "Clear",
+			attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: palette.secondaryText]
+		)
+		hoverDidChange()
+	}
+
+	override func hoverDidChange() {
+		clearButton.isHidden = !isHovered
+	}
+}
+
+struct SidebarFooterView: View {
+	let store: BrowserStore
+	let isAgentPopoverOpen: Bool
+	let onToggleAgentPopover: () -> Void
+	let onTogglePlayPause: (UUID, Bool) -> Void
+	let onToggleMute: (UUID) -> Void
+	let onTogglePiP: (UUID) -> Void
+
+	var body: some View {
+		let track = store.primaryNowPlaying
+		let agentLabel = store.sidebarAgentIndicatorLabel
+		if track != nil || agentLabel != nil {
+			let palette = store.activeSpace.palette
+			let (accent, primary, secondary) = (Color(nsColor: palette.accent), Color(nsColor: palette.primaryText), Color(nsColor: palette.secondaryText))
+			VStack(spacing: 6) {
+				if let track {
+					let subtitle = [track.artist, track.album].compactMap { $0?.nonEmptyTrimmed }.joined(separator: " · ")
+					HStack(spacing: 8) {
+						Image(systemName: track.isPlaying ? "waveform" : "music.note")
+							.font(.system(size: 12, weight: .semibold))
+							.foregroundStyle(track.isPlaying ? accent : secondary)
+							.frame(width: 16, height: 16)
+						VStack(alignment: .leading, spacing: 1) {
+							Text(track.title).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(primary).lineLimit(1)
+							if !subtitle.isEmpty {
+								Text(subtitle).font(.system(size: 10)).foregroundStyle(secondary).lineLimit(1)
+							}
+						}
+						Spacer(minLength: 4)
+						HStack(spacing: 2) {
+							if track.canTogglePictureInPicture || track.isPictureInPicture {
+								miniButton(track.isPictureInPicture ? "pip.exit" : "pip.enter", "Picture in Picture", secondary) { onTogglePiP(track.tabID) }
+							}
+							miniButton(track.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill", "Mute / Unmute", secondary) { onToggleMute(track.tabID) }
+							miniButton(track.isPlaying ? "pause.fill" : "play.fill", "Play / Pause", primary) { onTogglePlayPause(track.tabID, track.isPlaying) }
+						}
+					}
+					.padding(.leading, 9).padding(.trailing, 7).frame(height: 44)
+					.background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(nsColor: palette.pillFill)).stroke(primary.opacity(0.12), lineWidth: 0.5))
+					.contentShape(Rectangle())
+					.onTapGesture { store.selectTab(track.tabID) }
+				}
+				if let agentLabel {
+					SidebarAgentIndicatorPill(
+						label: agentLabel,
+						palette: palette,
+						isActive: isAgentPopoverOpen || store.activeTab?.kind == .agent,
+						onTap: onToggleAgentPopover
+					)
+				}
+			}
+			.padding(.top, 6)
+		}
+	}
+
+	private func miniButton(_ symbol: String, _ help: String, _ color: Color, action: @escaping () -> Void) -> some View {
+		Button(action: action) {
+			Image(systemName: symbol).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(color).frame(width: 21, height: 21).contentShape(Rectangle())
+		}
+		.buttonStyle(.plain)
+		.help(help)
+	}
+}
+
+@MainActor
+final class SidebarFooterBackdropView: NSView {
+	static let fadeHeight: CGFloat = 26
+
+	private let blurView = NSVisualEffectView()
+	private let tintLayer = CAGradientLayer()
+	private var lastMaskHeight: CGFloat = 0
+
+	override init(frame frameRect: NSRect) {
+		super.init(frame: frameRect)
+		wantsLayer = true
+		isHidden = true
+		blurView.material = .sidebar
+		blurView.blendingMode = .withinWindow
+		blurView.state = .followsWindowActiveState
+		addSubview(blurView)
+		blurView.pinEdges(to: self)
+
+		tintLayer.startPoint = CGPoint(x: 0.5, y: 1)
+		tintLayer.endPoint = CGPoint(x: 0.5, y: 0)
+		layer?.addSublayer(tintLayer)
+		applyPalette(.defaultGraphite)
+	}
+
+	@available(*, unavailable)
+	required init?(coder _: NSCoder) {
+		fatalError("init(coder:) is unavailable")
+	}
+
+	override func hitTest(_: NSPoint) -> NSView? {
+		nil
+	}
+
+	override func layout() {
+		super.layout()
+		CATransaction.withoutAnimation {
+			tintLayer.frame = bounds
+			guard bounds.height > 1 else { return }
+			let fadeEnd = min(1, Double(Self.fadeHeight / bounds.height))
+			tintLayer.locations = [0, NSNumber(value: fadeEnd * 0.55), NSNumber(value: fadeEnd), 1]
+			if abs(lastMaskHeight - bounds.height) > 1 {
+				lastMaskHeight = bounds.height
+				blurView.maskImage = Self.makeVerticalMaskImage(fadeFraction: CGFloat(fadeEnd))
+			}
+		}
+	}
+
+	func applyPalette(_ palette: SpacePalette) {
+		let tint = palette.tint
+		CATransaction.withoutAnimation {
+			tintLayer.colors = [tint.withAlphaComponent(0).cgColor, tint.withAlphaComponent(0.55).cgColor, tint.withAlphaComponent(0.88).cgColor, tint.withAlphaComponent(0.96).cgColor]
+		}
+	}
+
+	private static func makeVerticalMaskImage(fadeFraction: CGFloat) -> NSImage {
+		let solidTop = max(0, min(1, 1 - fadeFraction))
+		let midFade = min(1, solidTop + fadeFraction * 0.55)
+		let image = NSImage(size: NSSize(width: 1, height: 64), flipped: false) { rect in
+			NSGradient(colorsAndLocations: (.black, 0.0), (.black, solidTop), (.black.withAlphaComponent(0.35), midFade), (.clear, 1.0))?.draw(in: rect, angle: 90)
+			return true
+		}
+		image.resizingMode = .stretch
+		image.capInsets = NSEdgeInsets()
+		return image
+	}
+}

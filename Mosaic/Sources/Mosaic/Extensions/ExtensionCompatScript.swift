@@ -1,0 +1,96 @@
+import WebKit
+import CryptoKit
+import Foundation
+
+enum ExtensionCompatScript: Sendable {
+	static let internalPortID = "mosaic-internal-compat"
+	static let compatFilename = "_mosaic_compat.js"
+	static let bootstrapFilename = "_mosaic_sw_bootstrap.js"
+
+	private static let body = loadResource("extension-compat")
+
+	@MainActor static let embeddedExtensionFrameUserScript = WKUserScript(
+		source: "(() => {\n  const SCHEME = \(URL.webExtensionScheme.jsonEncoded);\n\(loadResource("extension-frame-relay"))})();\n",
+		injectionTime: .atDocumentStart, forMainFrameOnly: false
+	)
+
+	@MainActor static let sharedMultiHostBodyScript = WKUserScript(
+		source: """
+		(() => {
+		  if (typeof location === 'undefined' || location.protocol !== '\(URL.webExtensionScheme):') return;
+		  const CAPS = globalThis.__mosaicCapsByHost?.[location.hostname.toLowerCase()];
+		  if (!CAPS) return;
+		  const PORT_ID = \(internalPortID.jsonEncoded);
+		\(body)})();
+		""",
+		injectionTime: .atDocumentStart,
+		forMainFrameOnly: false
+	)
+
+	static func makeScript(permissions: Set<String>) -> String {
+		let capsJSON = encodeJSON(Dictionary(uniqueKeysWithValues: permissions.map { ($0, true) }))
+		return "(() => {\n  const CAPS = \(capsJSON);\n  const PORT_ID = \(internalPortID.jsonEncoded);\n\(body)})();\n"
+	}
+
+	@MainActor
+	static func makeMultiHostConfigScript(capsByHost: [String: Set<String>]) -> WKUserScript {
+		let map = Dictionary(uniqueKeysWithValues: capsByHost.map { host, perms in
+			(host.lowercased(), Dictionary(uniqueKeysWithValues: perms.map { ($0, true) }))
+		})
+		return WKUserScript(
+			source: "globalThis.__mosaicCapsByHost = \(encodeJSON(map));\n",
+			injectionTime: .atDocumentStart,
+			forMainFrameOnly: false
+		)
+	}
+
+	static func writeCompatScript(in directoryURL: URL, permissions: Set<String>) throws {
+		let script = makeScript(permissions: permissions)
+		let stamp = "// mosaic-compat-sha256: \(SHA256.hash(data: Data(script.utf8)).hexString)\n"
+		let stampData = Data(stamp.utf8)
+		let url = directoryURL.appending(path: compatFilename, directoryHint: .notDirectory)
+		if let handle = try? FileHandle(forReadingFrom: url) {
+			defer { try? handle.close() }
+			if let prefix = try? handle.read(upToCount: stampData.count), prefix == stampData {
+				return
+			}
+		}
+		try MosaicPaths.writePrivateFile(stampData + Data(script.utf8), to: url)
+	}
+
+	static func writeFiles(
+		in directoryURL: URL,
+		permissions: Set<String>,
+		originalServiceWorker: String?,
+		isModuleWorker: Bool
+	) throws {
+		try writeCompatScript(in: directoryURL, permissions: permissions)
+		if let sw = originalServiceWorker {
+			let normalized = sw.hasPrefix("/") ? String(sw.dropFirst()) : sw
+			let relCompat = "./\(compatFilename)".jsonEncoded
+			let relWorker = "./\(normalized)".jsonEncoded
+			let bootstrap = isModuleWorker
+				? "import \(relCompat);\nimport \(relWorker);\n"
+				: "importScripts(\(relCompat), \(relWorker));\n"
+			try MosaicPaths.writePrivateFile(
+				Data(bootstrap.utf8),
+				to: directoryURL.appending(path: bootstrapFilename, directoryHint: .notDirectory)
+			)
+		}
+	}
+
+	private static func loadResource(_ name: String) -> String {
+		guard let url = Bundle.module.url(forResource: name, withExtension: "js"),
+		      let content = try? String(contentsOf: url, encoding: .utf8) else
+		{
+			preconditionFailure("Missing bundled \(name).js resource")
+		}
+		return content
+	}
+
+	private static func encodeJSON<T: Encodable>(_ value: T) -> String {
+		let encoder = JSONEncoder()
+		encoder.outputFormatting = [.sortedKeys]
+		return (try? encoder.encode(value)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+	}
+}

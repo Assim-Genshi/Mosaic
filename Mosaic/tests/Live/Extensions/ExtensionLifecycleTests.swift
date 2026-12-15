@@ -1,0 +1,282 @@
+import AppKit
+import WebKit
+import Testing
+import Foundation
+@testable import Mosaic
+import Dependencies
+
+extension LiveSuite {
+	@Suite("Extensions: Lifecycle, Isolation & Site Access")
+	@MainActor
+	struct ExtensionLifecycleTests {
+		@Test func `ExtensionManager installs signed CRX3, toggles enabled state, uninstalls cleanly, and rejects symlinks`() async throws {
+			try await withTempDirectory("mosaic-ext-live") { tempRoot in
+				let (crxData, chromeID) = try CRX3Fixture.buildSigned(files: [
+					"manifest.json": """
+					{
+					  "manifest_version": 3, "name": "Mosaic Live Test", "version": "1.0.0",
+					  "description": "Minimal MV3 extension", "permissions": ["storage", "activeTab"],
+					  "action": { "default_title": "Mosaic Test Action", "default_popup": "popup.html" }
+					}
+					""",
+					"popup.html": "<!doctype html><html><body>Hello Extension</body></html>",
+				])
+
+				let profileID = try await ExtensionHarness.seededProfileID()
+				let manager = ExtensionManager(storageRoot: tempRoot, notifications: TestNotificationClient(), downloader: { _ in crxData })
+				manager.dataStoreProvider = { _ in .nonPersistent() }
+
+				let record = try await manager.installFromChromeWebStore(chromeID, profileID: profileID)
+				#expect(record.name == "Mosaic Live Test" && record.version == "1.0.0" && record.chromeID == chromeID && record.isEnabled)
+				#expect(manager.toolbarItems(for: profileID, activeTabID: nil).first?.presentsPopup == true)
+
+				await manager.setEnabled(record.id, isEnabled: false)
+				#expect(manager.toolbarItems(for: profileID, activeTabID: nil).isEmpty)
+				await manager.setEnabled(record.id, isEnabled: true)
+				#expect(manager.toolbarItems(for: profileID, activeTabID: nil).count == 1)
+
+				let extDir = tempRoot.appending(path: record.folderName)
+				#expect(FileManager.default.fileExists(atPath: extDir.path))
+				await manager.uninstall(record.id)
+				#expect(manager.installed.isEmpty && !FileManager.default.fileExists(atPath: extDir.path))
+
+				let symlinkSource = tempRoot.appending(path: "bad_unpacked", directoryHint: .isDirectory)
+				try FileManager.default.createDirectory(at: symlinkSource, withIntermediateDirectories: true)
+				try FileManager.default.createSymbolicLink(at: symlinkSource.appending(path: "leak"), withDestinationURL: URL(fileURLWithPath: "/etc/hosts"))
+				await #expect(throws: ExtensionInstallError.self) {
+					_ = try await manager.installUnpacked(from: symlinkSource, profileID: profileID)
+				}
+			}
+		}
+
+		@Test func `Loaded extensions use a stable per-install baseURL, profile data store, and controller-matched tab adapters`() async throws {
+			let profileStore = WKWebsiteDataStore.nonPersistent()
+			try await ExtensionHarness.withUnpacked(files: [
+				"manifest.json": #"{"manifest_version":3,"name":"Stable Origin Ext","version":"1.0.0","description":"test"}"#,
+			], dataStore: profileStore) { ext in
+				let ctx = try #require(ext.wkContext)
+				#expect(ctx.baseURL == URL(string: "chrome-extension://\(ext.record.id.uuidString.lowercased())/")!)
+				#expect(ext.controller.configuration.webViewConfiguration.websiteDataStore === profileStore)
+				#expect(ctx.webViewConfiguration?.websiteDataStore === profileStore)
+				#expect(ctx.webViewConfiguration?.websiteDataStore !== WKWebsiteDataStore.default())
+
+				let extWin = MosaicExtensionWindowAdapter(profileID: ext.profileID, tabLookup: { _ in nil })
+				let extPageWV = try WKWebView(frame: .zero, configuration: #require(ctx.webViewConfiguration))
+				#expect(MosaicExtensionTabAdapter(tabID: UUID(), profileID: ext.profileID, windowAdapter: extWin, popupWebView: extPageWV).webView(for: ctx) === extPageWV)
+
+				let unconfigured = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+				#expect(MosaicExtensionTabAdapter(tabID: UUID(), profileID: ext.profileID, windowAdapter: extWin, popupWebView: unconfigured).webView(for: ctx) == nil)
+
+				let mismatchedCfg = WKWebViewConfiguration()
+				mismatchedCfg.webExtensionController = WKWebExtensionController(configuration: .nonPersistent())
+				let mismatched = WKWebView(frame: .zero, configuration: mismatchedCfg)
+				#expect(MosaicExtensionTabAdapter(tabID: UUID(), profileID: ext.profileID, windowAdapter: extWin, popupWebView: mismatched).webView(for: ctx) == nil)
+			}
+		}
+
+		@Test func `Content script runtime.sendMessage resolves sender.tab across Cmd+T, cold-wake, swapped, and auxiliary tabs`() async throws {
+			let server = try await LoopbackHTTPServer.start { _ in LoopbackHTTPServer.response(body: "<html><body>ok</body></html>") }
+			defer { server.stop() }
+
+			let profileID = try await ExtensionHarness.seededProfileID()
+			let (coldID, cmdTID, auxID) = (UUID(), UUID(), UUID())
+			let host = TestExtensionTabHost(profileID: profileID, tabID: coldID)
+			let dataStore = WKWebsiteDataStore.nonPersistent()
+
+			try await ExtensionHarness.withUnpacked(files: [
+				"manifest.json": #"{"manifest_version":3,"name":"TabMsg","version":"1","description":"test","background":{"service_worker":"bg.js"},"content_scripts":[{"matches":["http://127.0.0.1/*"],"js":["c.js"],"run_at":"document_idle"}],"host_permissions":["http://127.0.0.1/*"]}"#,
+				"bg.js": "chrome.runtime.onMessage.addListener((m,s,r)=>r({p:m.p,ok:s.tab?.id>=0}));",
+				"c.js": "chrome.runtime.sendMessage({p:location.pathname},r=>{const e=chrome.runtime.lastError?.message;document.title=e?'ERR:'+e:'OK:'+r.p+':'+r.ok;});",
+			], dataStore: dataStore, browserHost: host) { ext in
+				let ctx = try #require(ext.wkContext)
+				try await ctx.loadBackgroundContent()
+
+				@MainActor func check(_ path: String, attach: (WKWebView) -> Void) async {
+					let cfg = WKWebViewConfiguration()
+					cfg.websiteDataStore = dataStore
+					cfg.webExtensionController = ext.controller
+					let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 100, height: 100), configuration: cfg)
+					attach(wv)
+					wv.load(URLRequest(url: server.url(path)))
+					#expect(await eventually(timeout: .seconds(15)) { (wv.title ?? "").hasPrefix("OK:") || (wv.title ?? "").hasPrefix("ERR:") })
+					#expect(wv.title == "OK:\(path):true")
+				}
+
+				await check("/cold") { host.webViews[coldID] = $0 }
+				await check("/swapped") { host.webViews[coldID] = $0 }
+				await check("/cmdt") {
+					host.tabIDs.append(cmdTID); host.activeTabID = cmdTID; host.webViews[cmdTID] = $0
+					ext.manager.notifyTabActivated(cmdTID, previousTabID: coldID, profileID: ext.profileID)
+				}
+				let auxWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
+				auxWin.isReleasedWhenClosed = false
+				await check("/aux") {
+					ext.manager.registerPopupWindow(tabID: auxID, profileID: ext.profileID, window: auxWin, webView: $0, url: server.url("/aux"))
+				}
+				auxWin.close()
+				#expect(ext.manager.webExtensionController(ext.controller, openWindowsFor: ctx).count == 1)
+			}
+		}
+
+		@Test func `Overlapping content_scripts patterns collapse to minimal grants and inject once`() async throws {
+			let pathEntries = (0..<12).map { idx in
+				#"{ "matches": ["*://inject.example.com/p\#(idx)", "*://inject.example.com/p\#(idx)/*"], "js": ["noop.js"] }"#
+			}.joined(separator: ",\n")
+
+			try await ExtensionHarness.withUnpacked(files: [
+				"manifest.json": """
+				{
+				  "manifest_version": 3, "name": "Single Inject Ext", "version": "1.0.0", "description": "test",
+				  "host_permissions": ["*://*.example.com/*"],
+				  "content_scripts": [
+				    { "matches": ["*://inject.example.com/*"], "js": ["count.js"], "run_at": "document_start", "world": "MAIN" },
+				    \(pathEntries)
+				  ]
+				}
+				""",
+				"count.js": "window.__mosaicInjectCount = (window.__mosaicInjectCount || 0) + 1;",
+				"noop.js": "// noop\n",
+			]) { ext in
+				let ctx = try #require(ext.wkContext)
+				#expect(ctx.grantedPermissionMatchPatterns.count == 1)
+
+				let cfg = WKWebViewConfiguration()
+				cfg.websiteDataStore = ext.dataStore
+				cfg.webExtensionController = ext.controller
+				let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 200, height: 150), configuration: cfg)
+				try await wv.loadHTMLAndWait("<!doctype html><html><head><title>Injected</title></head><body>ok</body></html>", baseURL: URL(string: "https://inject.example.com/")!)
+				#expect(try await wv.js("window.__mosaicInjectCount || 0") as Int? == 1)
+			}
+		}
+
+		@Test func `allowInPrivate gates hasAccessToPrivateData, private toolbar items, windows, and injection`() async throws {
+			let (privateProfileID, privateTabID) = (UUID(), UUID())
+			let privateStore = WKWebsiteDataStore.nonPersistent()
+
+			try await ExtensionHarness.withUnpacked(files: [
+				"manifest.json": """
+				{
+				  "manifest_version": 3, "name": "Private Toggle Ext", "version": "1.0.0", "description": "test",
+				  "action": { "default_title": "Private Toggle" },
+				  "content_scripts": [{ "matches": ["https://priv.example.com/*"], "js": ["content.js"], "run_at": "document_start" }]
+				}
+				""",
+				"content.js": "document.documentElement.dataset.mosaicPriv = '1';",
+			]) { ext in
+				let privateHost = TestExtensionTabHost(profileID: privateProfileID, tabID: privateTabID)
+				ext.manager.registerPrivateWindow(host: privateHost, sourceProfileID: ext.profileID, privateProfileID: privateProfileID)
+				defer { ext.manager.unregisterPrivateWindow(privateProfileID: privateProfileID) }
+				let ctx = try #require(ext.wkContext)
+
+				@MainActor func loadPrivatePageInjected() async throws -> Bool {
+					let cfg = WKWebViewConfiguration()
+					cfg.websiteDataStore = privateStore
+					cfg.userContentController = WKUserContentController()
+					cfg.webExtensionController = ext.controller
+					let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 200, height: 150), configuration: cfg)
+					try await wv.loadHTMLAndWait("<!doctype html><html><head><title>PrivLoaded</title></head><body>ok</body></html>", baseURL: URL(string: "https://priv.example.com/")!)
+					return (try? await wv.js("document.documentElement.dataset.mosaicPriv === '1'")) as Bool? ?? false
+				}
+
+				#expect(!ext.record.allowInPrivate && !ctx.hasAccessToPrivateData)
+				#expect(ext.manager.toolbarItems(for: privateProfileID, activeTabID: privateTabID).isEmpty)
+				#expect(ext.manager.webExtensionController(ext.controller, openWindowsFor: ctx).allSatisfy { !$0.isPrivate!(for: ctx) })
+				#expect(try await loadPrivatePageInjected() == false)
+
+				ext.manager.setAllowInPrivate(ext.record.id, allow: true)
+				#expect(ctx.hasAccessToPrivateData && ext.manager.toolbarItems(for: privateProfileID, activeTabID: privateTabID).map(\.id) == [ext.record.id])
+				#expect(ext.manager.webExtensionController(ext.controller, openWindowsFor: ctx).contains { $0.isPrivate!(for: ctx) })
+				#expect(try await loadPrivatePageInjected() == true)
+
+				ext.manager.setAllowInPrivate(ext.record.id, allow: false)
+				#expect(!ctx.hasAccessToPrivateData && ext.manager.toolbarItems(for: privateProfileID, activeTabID: privateTabID).isEmpty)
+				#expect(try await loadPrivatePageInjected() == false)
+			}
+		}
+
+		@Test func `Customizable site access policy restricts specific-site and all-sites extensions in WebKit`() async throws {
+			try await withTempDirectory("mosaic-site-access") { tempRoot in
+				let specificDir = tempRoot.appending(path: "Specific", directoryHint: .isDirectory)
+				let allSitesDir = tempRoot.appending(path: "AllSites", directoryHint: .isDirectory)
+				try ExtensionHarness.writeFiles([
+					"manifest.json": #"{"manifest_version":3,"name":"Specific Site Ext","version":"1.0","description":"test","host_permissions":["https://alpha.example/*","https://beta.example/*"]}"#,
+				], to: specificDir)
+				try ExtensionHarness.writeFiles([
+					"manifest.json": #"{"manifest_version":3,"name":"All Sites Ext","version":"1.0","description":"test","host_permissions":["<all_urls>"]}"#,
+				], to: allSitesDir)
+
+				let profileID = try await ExtensionHarness.seededProfileID()
+				let manager = ExtensionManager(storageRoot: tempRoot.appending(path: "store"), notifications: TestNotificationClient())
+				manager.dataStoreProvider = { _ in .nonPersistent() }
+				let alphaURL = URL(string: "https://alpha.example/page")!
+				let betaURL = URL(string: "https://beta.example/page")!
+
+				let specific = try await manager.installUnpacked(from: specificDir, profileID: profileID)
+				let controller = manager.controller(for: profileID)
+				let specificCtx = try #require(controller.extensionContexts.first { $0.uniqueIdentifier == specific.id.uuidString })
+				let details = manager.details(for: specific.id, iconSize: CGSize(width: 32, height: 32))
+				#expect(!details.accessesAllSites && details.requestedPatterns == ["https://alpha.example/*", "https://beta.example/*"])
+				#expect(specificCtx.hasAccess(to: alphaURL) && specificCtx.hasAccess(to: betaURL))
+
+				manager.updateSiteAccess(for: specific.id) { $0.setPattern("https://alpha.example/*", allowed: false, among: details.requestedPatterns) }
+				#expect(manager.siteAccessPolicy(for: specific.id).mode == .specificSites && !specificCtx.hasAccess(to: alphaURL) && specificCtx.hasAccess(to: betaURL))
+
+				manager.updateSiteAccess(for: specific.id) { $0.setPattern("https://alpha.example/*", allowed: true, among: details.requestedPatterns) }
+				#expect(manager.siteAccessPolicy(for: specific.id).mode == .allAllowed && specificCtx.hasAccess(to: alphaURL))
+
+				let allExt = try await manager.installUnpacked(from: allSitesDir, profileID: profileID)
+				let allCtx = try #require(controller.extensionContexts.first { $0.uniqueIdentifier == allExt.id.uuidString })
+				#expect(allCtx.hasAccess(to: alphaURL) && allCtx.hasAccess(to: betaURL))
+
+				manager.updateSiteAccess(for: allExt.id) { $0 = ExtensionSiteAccessPolicy(mode: .onClick) }
+				#expect(!allCtx.hasAccess(to: alphaURL) && !allCtx.hasAccess(to: betaURL))
+
+				#expect(manager.updateSiteAccess(for: allExt.id) { $0.addAllowedSite("alpha.example") })
+				#expect(manager.siteAccessPolicy(for: allExt.id).mode == .specificSites && allCtx.hasAccess(to: alphaURL) && !allCtx.hasAccess(to: betaURL))
+
+				manager.updateSiteAccess(for: allExt.id) { $0.removeAllowedSite("*://alpha.example/*") }
+				#expect(!allCtx.hasAccess(to: alphaURL))
+
+				await manager.uninstall(specific.id)
+				await manager.uninstall(allExt.id)
+			}
+		}
+
+		@Test func `AppSession wires extension controller and matching data store before initial tab creation`() throws {
+			let suiteName = "MosaicAppSessionExt-\(UUID().uuidString)"
+			let defaults = try #require(UserDefaults(suiteName: suiteName))
+			defer { defaults.removePersistentDomain(forName: suiteName) }
+
+			try withTempDirectory("mosaic-appsession-ext") { tempRoot in
+				try withDependencies {
+					$0.defaultAppStorage = defaults
+					$0.mosaicStorageRoot = tempRoot
+				} operation: {
+					defaults.set(false, forKey: "adblockBlockAds")
+					defaults.set(false, forKey: "adblockBlockTrackers")
+					defaults.set(false, forKey: "adblockBlockCookieBanners")
+
+					let session = AppSession()
+					let profileID = try #require(session.store.activeProfile?.id)
+					let initialTabID = try #require(session.store.activeTabID)
+					defer {
+						session.stop()
+						for live in session.pool.liveSessions {
+							session.pool.closeTab(live.tabID)
+						}
+						session.mainWindowController.window?.close()
+						session.runtime.releasePersistentDataStore(for: profileID)
+					}
+
+					#expect(session.pool.liveTabCount == 0 && session.mainWindowController.extensionManager === session.extensionManager)
+					session.start()
+
+					let initialWebView = try #require(session.pool.webView(for: initialTabID))
+					let controller = session.extensionManager.controller(for: profileID)
+					#expect(initialWebView.configuration.webExtensionController === controller)
+					#expect(initialWebView.configuration.websiteDataStore === controller.configuration.defaultWebsiteDataStore)
+				}
+			}
+		}
+	}
+}

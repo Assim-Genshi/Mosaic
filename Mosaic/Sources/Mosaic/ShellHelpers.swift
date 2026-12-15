@@ -1,0 +1,1222 @@
+import AppKit
+import WebKit
+import Symbols
+import SnapKit
+import SwiftUI
+import ObjectiveC
+import Dependencies
+import SecurityInterface
+
+@MainActor
+extension CATransaction {
+	static func withoutAnimation(_ body: () -> Void) {
+		begin(); setDisableActions(true); body(); commit()
+	}
+}
+
+@MainActor
+extension CALayer {
+	private func commitAnimation(_ anim: CABasicAnimation, _ keyPath: String, from: Any?, to: Any, key: String?) {
+		let start = from ?? presentation()?.value(forKeyPath: keyPath) ?? value(forKeyPath: keyPath)
+		CATransaction.withoutAnimation { setValue(to, forKeyPath: keyPath) }
+		anim.fromValue = start; anim.toValue = to
+		add(anim, forKey: key ?? keyPath)
+	}
+
+	func animate(
+		_ keyPath: String, from: Any? = nil, to: Any, duration: CFTimeInterval,
+		timing: CAMediaTimingFunction = .init(name: .easeOut), key: String? = nil
+	) {
+		let anim = CABasicAnimation(keyPath: keyPath)
+		anim.duration = duration; anim.timingFunction = timing
+		commitAnimation(anim, keyPath, from: from, to: to, key: key)
+	}
+
+	func animateSpring(
+		_ keyPath: String, from: Any? = nil, to: Any, stiffness: CGFloat, damping: CGFloat,
+		initialVelocity: CGFloat = 0, maxDuration: CFTimeInterval? = nil, key: String? = nil
+	) {
+		let anim = CASpringAnimation.make(keyPath: keyPath, stiffness: stiffness, damping: damping, initialVelocity: initialVelocity, maxDuration: maxDuration)
+		commitAnimation(anim, keyPath, from: from, to: to, key: key)
+	}
+
+	func animateKeyframes(
+		_ keyPath: String, values: [Any], keyTimes: [NSNumber], duration: CFTimeInterval,
+		timingFunctions: [CAMediaTimingFunction]? = nil, key: String
+	) {
+		let anim = CAKeyframeAnimation(keyPath: keyPath)
+		anim.values = values; anim.keyTimes = keyTimes; anim.duration = duration; anim.timingFunctions = timingFunctions
+		add(anim, forKey: key)
+	}
+
+	func setSymbol(_ name: String, pointSize: CGFloat, weight: NSFont.Weight, color: NSColor, scale: CGFloat) {
+		let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight).applying(.init(paletteColors: [color]))
+		guard let symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config) else { return }
+		CATransaction.withoutAnimation { contentsScale = scale; contents = symbol.layerContents(forContentsScale: scale) }
+	}
+}
+
+@MainActor
+extension CAMediaTimingFunction {
+	static let mosaicEaseOut = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+}
+
+extension CASpringAnimation {
+	static func make(
+		keyPath: String? = nil, mass: CGFloat = 1.0, stiffness: CGFloat, damping: CGFloat,
+		initialVelocity: CGFloat = 0, maxDuration: CFTimeInterval? = nil
+	) -> CASpringAnimation {
+		let spring = CASpringAnimation(keyPath: keyPath)
+		spring.mass = mass; spring.stiffness = stiffness; spring.damping = damping; spring.initialVelocity = initialVelocity
+		spring.duration = maxDuration.map { min($0, spring.settlingDuration) } ?? spring.settlingDuration
+		return spring
+	}
+}
+
+@MainActor
+final class PassthroughView: NSView {
+	override func hitTest(_: NSPoint) -> NSView? {
+		nil
+	}
+}
+
+@MainActor
+extension NSView {
+	func addSubviews(_ views: NSView...) {
+		views.forEach(addSubview)
+	}
+
+	func styleRounded(
+		radius: CGFloat, continuous: Bool = true, fill: NSColor? = nil,
+		border: NSColor? = nil, borderWidth: CGFloat = 0, clips: Bool = false
+	) {
+		wantsLayer = true
+		layer?.cornerRadius = radius
+		if continuous {
+			layer?.cornerCurve = .continuous
+		}
+		if let fill {
+			layer?.backgroundColor = fill.cgColor
+		}
+		if let border {
+			layer?.borderColor = border.cgColor
+		}
+		if borderWidth > 0 {
+			layer?.borderWidth = borderWidth
+		}
+		if clips {
+			clipsToBounds = true
+		}
+	}
+
+	func installFindBar(_ findBar: FindBarView) {
+		addSubview(findBar)
+		findBar.snp.makeConstraints { $0.trailing.equalToSuperview().inset(14); $0.top.equalToSuperview().offset(12) }
+	}
+
+	func installPageOverlay(_ pageOverlay: PageOverlayView) {
+		mountAutoresizing(pageOverlay)
+	}
+
+	func mountWebViewport(_ webView: MosaicWebView, findBar: FindBarView, pageOverlay: PageOverlayView? = nil) {
+		mountAutoresizing(webView)
+		if let pageOverlay {
+			installPageOverlay(pageOverlay)
+		}
+		installFindBar(findBar)
+	}
+
+	static func makeSeparator() -> NSView {
+		SeparatorView()
+	}
+
+	func pinEdges(to container: NSView, horizontal: CGFloat = 0, vertical: CGFloat = 0) {
+		snp.makeConstraints {
+			$0.leading.trailing.equalTo(container).inset(horizontal)
+			$0.top.bottom.equalTo(container).inset(vertical)
+		}
+	}
+
+	func applyDropShadow(alpha: CGFloat, radius: CGFloat, offset: NSSize) {
+		wantsLayer = true
+		let color = NSColor.black.withAlphaComponent(alpha)
+		let s = NSShadow()
+		s.shadowColor = color
+		s.shadowBlurRadius = radius
+		s.shadowOffset = offset
+		shadow = s
+		layer?.shadowColor = color.cgColor
+		layer?.shadowOpacity = 1; layer?.shadowRadius = radius; layer?.shadowOffset = offset
+	}
+
+	func updateRoundedShadowPath(radius: CGFloat) {
+		guard let layer, bounds.width > 0, bounds.height > 0 else { return }
+		let r = min(radius, min(bounds.width, bounds.height) / 2)
+		layer.shadowPath = CGPath(roundedRect: bounds, cornerWidth: r, cornerHeight: r, transform: nil)
+	}
+
+	func mountAutoresizing(_ subview: NSView) {
+		subview.removeFromSuperview()
+		subview.translatesAutoresizingMaskIntoConstraints = true
+		subview.autoresizingMask = [.width, .height]
+		subview.frame = bounds
+		addSubview(subview)
+	}
+
+	var isMouseInside: Bool {
+		window.map { bounds.contains(convert($0.mouseLocationOutsideOfEventStream, from: nil)) } ?? false
+	}
+
+	func installHoverTracking(owner: Any? = nil) {
+		addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: owner ?? self))
+	}
+}
+
+@MainActor
+extension NSStackView {
+	static func make(
+		_ orientation: NSUserInterfaceLayoutOrientation, spacing: CGFloat,
+		alignment: NSLayoutConstraint.Attribute = .centerY,
+		distribution: NSStackView.Distribution = .gravityAreas, views: [NSView] = []
+	) -> NSStackView {
+		let stack = NSStackView(views: views)
+		stack.orientation = orientation; stack.spacing = spacing; stack.alignment = alignment; stack.distribution = distribution
+		return stack
+	}
+
+	func clearArrangedSubviews() {
+		for subview in arrangedSubviews {
+			removeArrangedSubview(subview); subview.removeFromSuperview()
+		}
+	}
+}
+
+@MainActor
+extension NSTextField {
+	func configureLabel(
+		size: CGFloat, weight: NSFont.Weight = .regular, color: NSColor? = nil,
+		lineBreak: NSLineBreakMode? = nil, compressible: Bool = false
+	) {
+		font = .systemFont(ofSize: size, weight: weight)
+		if let color {
+			textColor = color
+		}
+		if let lineBreak {
+			lineBreakMode = lineBreak
+		}
+		if compressible {
+			setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+		}
+	}
+
+	func updateTrailingFade(mask: CAGradientLayer, fadeWidth: CGFloat = 18, clearTrailing: CGFloat = 0) {
+		let (width, visible) = (bounds.width, max(0, bounds.width - clearTrailing))
+		guard width > 0, intrinsicContentSize.width > visible + 1 else { layer?.mask = nil; return }
+		CATransaction.withoutAnimation {
+			mask.frame = bounds
+			mask.locations = [0, NSNumber(value: Double(max(0, (visible - fadeWidth) / width))), NSNumber(value: Double(visible / width)), 1]
+			layer?.mask = mask
+		}
+	}
+}
+
+extension CAGradientLayer {
+	static func makeTrailingFadeMask() -> CAGradientLayer {
+		let layer = CAGradientLayer()
+		layer.colors = [NSColor.black.cgColor, NSColor.black.cgColor, NSColor.clear.cgColor, NSColor.clear.cgColor]
+		layer.startPoint = CGPoint(x: 0, y: 0.5); layer.endPoint = CGPoint(x: 1, y: 0.5)
+		return layer
+	}
+}
+
+@MainActor
+extension WKWebView {
+	func reloadOrStop() {
+		if isLoading {
+			stopLoading()
+		} else {
+			reload()
+		}
+	}
+
+	@discardableResult
+	func loadNavigableURL(_ url: URL) -> WKNavigation? {
+		url.isFileURL ? loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent()) : load(url)
+	}
+}
+
+@MainActor
+extension MosaicWebView {
+	func observeOnMain<V: Sendable>(
+		_ keyPath: KeyPath<MosaicWebView, V>, options: NSKeyValueObservingOptions = [.new],
+		_ handler: @escaping @MainActor (MosaicWebView, V?, V?) -> Void
+	) -> NSKeyValueObservation {
+		observe(keyPath, options: options) { view, change in
+			let (oldValue, newValue) = (change.oldValue, change.newValue)
+			MainActor.assumeIsolated { handler(view, oldValue, newValue) }
+		}
+	}
+
+	func snapshot(rect: CGRect? = nil, width: CGFloat? = nil, afterScreenUpdates: Bool = false) async -> NSImage? {
+		guard isInteractivePage, bounds.width > 0, bounds.height > 0 else { return nil }
+		let config = WKSnapshotConfiguration()
+		if let rect {
+			config.rect = rect
+		}
+		if let width, width > 0 {
+			config.snapshotWidth = NSNumber(value: Double(width))
+		}
+		config.afterScreenUpdates = afterScreenUpdates
+		return try? await takeSnapshot(configuration: config)
+	}
+}
+
+@MainActor
+private final class SeparatorView: NSView {
+	override init(frame: NSRect) {
+		super.init(frame: frame); wantsLayer = true
+	}
+
+	@available(*, unavailable) required init?(coder _: NSCoder) {
+		fatalError("init(coder:) is unavailable")
+	}
+
+	override var wantsUpdateLayer: Bool {
+		true
+	}
+
+	override func updateLayer() {
+		layer?.backgroundColor = NSColor.separatorColor.cgColor
+	}
+}
+
+@MainActor
+class ClickableView: NSView {
+	var isEnabled = true {
+		didSet {
+			if !isEnabled {
+				isPressed = false; mouseDownPoint = nil; setHovered(false)
+			}
+		}
+	}
+
+	var onClick: (() -> Void)?
+	var onHoverChanged: ((Bool) -> Void)?
+	var onPressChanged: ((Bool) -> Void)?
+	var onBeginDrag: ((NSEvent) -> Bool)?
+	var dragThreshold: CGFloat = 4
+	var baseFill: NSColor? {
+		didSet { updateHoverFill() }
+	}
+
+	var hoverFill: NSColor? {
+		didSet { updateHoverFill() }
+	}
+
+	var absorbsChildClicks = false
+	var contextMenuProvider: (() -> NSMenu?)?
+	private(set) var isHovered = false
+	private(set) var isPressed = false
+	private var mouseDownPoint: NSPoint?
+
+	init(frame frameRect: NSRect = .zero, installsHover: Bool = true) {
+		super.init(frame: frameRect)
+		if installsHover {
+			installHoverTracking()
+		}
+	}
+
+	@available(*, unavailable) required init?(coder _: NSCoder) {
+		fatalError("init(coder:) is unavailable")
+	}
+
+	override var mouseDownCanMoveWindow: Bool {
+		false
+	}
+
+	override func hitTest(_ point: NSPoint) -> NSView? {
+		guard isEnabled, !isHidden else { return nil }
+		if absorbsChildClicks {
+			return bounds.contains(convert(point, from: superview)) ? self : nil
+		}
+		return super.hitTest(point)
+	}
+
+	override func menu(for _: NSEvent) -> NSMenu? {
+		isEnabled ? contextMenuProvider?() : nil
+	}
+
+	func hoverDidChange() {}
+
+	private func updateHoverFill() {
+		guard hoverFill != nil || baseFill != nil else { return }
+		layer?.backgroundColor = ((isHovered ? hoverFill : baseFill) ?? baseFill ?? .clear).cgColor
+	}
+
+	func setHovered(_ hovered: Bool) {
+		guard isHovered != hovered else { return }
+		isHovered = hovered
+		if !hovered, isPressed {
+			isPressed = false; onPressChanged?(false)
+		}
+		updateHoverFill()
+		hoverDidChange()
+		onHoverChanged?(hovered)
+	}
+
+	func syncHover() {
+		setHovered(isMouseInside)
+	}
+
+	override func mouseDown(with event: NSEvent) {
+		guard isEnabled else { return }
+		if event.modifierFlags.contains(.control) {
+			super.mouseDown(with: event); return
+		}
+		mouseDownPoint = convert(event.locationInWindow, from: nil)
+		isPressed = true; onPressChanged?(true)
+	}
+
+	override func mouseDragged(with event: NSEvent) {
+		guard isEnabled, let start = mouseDownPoint, let onBeginDrag else { return }
+		let cur = convert(event.locationInWindow, from: nil)
+		guard hypot(cur.x - start.x, cur.y - start.y) >= dragThreshold else { return }
+		mouseDownPoint = nil
+		if isPressed {
+			isPressed = false; onPressChanged?(false)
+		}
+		if onBeginDrag(event) {
+			setHovered(false)
+		}
+	}
+
+	override func mouseUp(with event: NSEvent) {
+		let shouldClick = isEnabled && mouseDownPoint != nil
+		mouseDownPoint = nil
+		if isPressed {
+			isPressed = false; onPressChanged?(false)
+		}
+		if shouldClick, bounds.contains(convert(event.locationInWindow, from: nil)) {
+			onClick?()
+		}
+	}
+
+	override func mouseEntered(with _: NSEvent) {
+		setHovered(true)
+	}
+
+	override func mouseExited(with _: NSEvent) {
+		setHovered(false)
+	}
+}
+
+@MainActor
+private final class PassthroughImageView: NSImageView {
+	override func hitTest(_: NSPoint) -> NSView? {
+		nil
+	}
+}
+
+@MainActor
+final class HoverIconButton: NSButton {
+	enum PressEffect: Equatable {
+		case none, scaleDown, nudgeLeft, nudgeRight, rotateClockwise
+	}
+
+	struct PressSpec: Equatable {
+		let keyPath: String?
+		let value: CGFloat
+		let scale: CGFloat
+	}
+
+	var baseFill: NSColor? {
+		didSet { updateHoverFill() }
+	}
+
+	var hoverFill: NSColor? {
+		didSet { updateHoverFill() }
+	}
+
+	var onLongPress: (() -> Void)?
+	var onHoverChanged: ((Bool) -> Void)?
+	var contextMenuProvider: (() -> NSMenu?)?
+	var pressEffect: PressEffect = .none {
+		didSet {
+			guard pressEffect != oldValue else { return }
+			setIconPressed(false)
+			if pressEffect != .none {
+				ensureIconView()
+			}
+		}
+	}
+
+	var isPressEffectSuppressed = false {
+		didSet {
+			if isPressEffectSuppressed {
+				setIconPressed(false)
+			}
+		}
+	}
+
+	var enablesCheckmarkFeedback = false {
+		didSet {
+			if enablesCheckmarkFeedback {
+				ensureCheckmarkView()
+			}
+		}
+	}
+
+	private var isHovered = false
+	private var isIconPressed = false
+	private var isShowingCheckmark = false
+	private var iconView: PassthroughImageView?
+	private var checkmarkView: PassthroughImageView?
+	private var checkmarkTask: Task<Void, Never>?
+
+	init(cornerRadius: CGFloat = 7, continuous: Bool = true) {
+		super.init(frame: .zero)
+		styleRounded(radius: cornerRadius, continuous: continuous)
+		installHoverTracking()
+	}
+
+	@available(*, unavailable) required init?(coder _: NSCoder) {
+		fatalError("init(coder:) is unavailable")
+	}
+
+	override var alignmentRectInsets: NSEdgeInsets {
+		NSEdgeInsets()
+	}
+
+	override var image: NSImage? {
+		get { iconView != nil ? iconView?.image : super.image }
+		set {
+			if let iconView {
+				iconView.image = newValue
+			} else {
+				super.image = newValue
+			}
+		}
+	}
+
+	override var symbolConfiguration: NSImage.SymbolConfiguration? {
+		didSet { iconView?.symbolConfiguration = symbolConfiguration; checkmarkView?.symbolConfiguration = symbolConfiguration }
+	}
+
+	override var contentTintColor: NSColor? {
+		didSet { applyIconTint() }
+	}
+
+	override var imageScaling: NSImageScaling {
+		didSet { iconView?.imageScaling = imageScaling }
+	}
+
+	override var isEnabled: Bool {
+		didSet {
+			iconView?.isEnabled = isEnabled
+			if !isEnabled {
+				setIconPressed(false)
+			}
+			updateHoverFill()
+		}
+	}
+
+	override func menu(for _: NSEvent) -> NSMenu? {
+		isEnabled ? contextMenuProvider?() : nil
+	}
+
+	override func layout() {
+		super.layout()
+		syncIconLayers()
+	}
+
+	private var restIconOpacity: Float {
+		guard let rgb = contentTintColor?.usingColorSpace(.sRGB), rgb.alphaComponent < 0.99 else { return 1 }
+		return Float(rgb.alphaComponent)
+	}
+
+	private func applyIconTint() {
+		if let iconView {
+			if let rgb = contentTintColor?.usingColorSpace(.sRGB), rgb.alphaComponent < 0.99 {
+				iconView.contentTintColor = rgb.withAlphaComponent(1)
+				if !isShowingCheckmark {
+					iconView.layer?.opacity = isIconPressed ? 1 : Float(rgb.alphaComponent)
+				}
+			} else {
+				iconView.contentTintColor = contentTintColor
+				if !isShowingCheckmark {
+					iconView.layer?.opacity = 1
+				}
+			}
+		}
+		checkmarkView?.contentTintColor = contentTintColor
+	}
+
+	@discardableResult
+	private func ensureIconView() -> PassthroughImageView {
+		if let iconView {
+			return iconView
+		}
+		let iv = PassthroughImageView()
+		iv.wantsLayer = true
+		iv.imageAlignment = .alignCenter
+		iv.image = super.image
+		iv.symbolConfiguration = super.symbolConfiguration
+		iv.imageScaling = super.imageScaling
+		iv.isEnabled = super.isEnabled
+		super.image = nil
+		addSubview(iv)
+		iconView = iv
+		applyIconTint()
+		syncIconLayers()
+		return iv
+	}
+
+	@discardableResult
+	private func ensureCheckmarkView() -> PassthroughImageView {
+		ensureIconView()
+		if let checkmarkView {
+			return checkmarkView
+		}
+		let cv = PassthroughImageView()
+		cv.wantsLayer = true
+		cv.imageAlignment = .alignCenter
+		cv.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "Copied")
+		cv.symbolConfiguration = symbolConfiguration
+		cv.contentTintColor = contentTintColor
+		cv.addSymbolEffect(.drawOff, animated: false)
+		addSubview(cv)
+		checkmarkView = cv
+		syncIconLayers()
+		return cv
+	}
+
+	private func syncIconLayers() {
+		let center = CGPoint(x: bounds.midX, y: bounds.midY)
+		for subview in [iconView, checkmarkView].compactMap(\.self) {
+			if subview.bounds.size != bounds.size {
+				subview.frame = bounds
+			}
+			guard let layer = subview.layer else { continue }
+			if layer.anchorPoint != CGPoint(x: 0.5, y: 0.5) || layer.position != center {
+				CATransaction.withoutAnimation {
+					layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+					layer.position = center
+				}
+			}
+		}
+	}
+
+	private func updateHoverFill() {
+		guard hoverFill != nil || baseFill != nil else { return }
+		let fill = (isHovered && isEnabled ? hoverFill : nil) ?? baseFill
+		layer?.backgroundColor = (fill ?? .clear).cgColor
+	}
+
+	static func pressAnimationSpec(for effect: PressEffect, pressed: Bool, isGeometryFlipped: Bool) -> PressSpec? {
+		let scale: CGFloat = pressed ? 0.95 : 1.0
+		switch effect {
+			case .none: return nil
+			case .scaleDown: return PressSpec(keyPath: nil, value: 0, scale: scale)
+			case .nudgeLeft: return PressSpec(keyPath: "transform.translation.x", value: pressed ? -2.75 : 0, scale: scale)
+			case .nudgeRight: return PressSpec(keyPath: "transform.translation.x", value: pressed ? 2.75 : 0, scale: scale)
+			case .rotateClockwise:
+				return PressSpec(keyPath: "transform.rotation.z", value: pressed ? (isGeometryFlipped ? 1 : -1) * (.pi / 2) : 0, scale: scale)
+		}
+	}
+
+	private func setIconPressed(_ pressed: Bool) {
+		let effective = pressed && !isPressEffectSuppressed && !isShowingCheckmark && pressEffect != .none
+		guard effective != isIconPressed else { return }
+		isIconPressed = effective
+		guard let layer = iconView?.layer else { return }
+		syncIconLayers()
+		let flipped = layer.superlayer?.isGeometryFlipped ?? layer.isGeometryFlipped
+		guard let spec = Self.pressAnimationSpec(for: pressEffect, pressed: effective, isGeometryFlipped: flipped) else { return }
+		let targetOpacity: Float = effective ? 1.0 : restIconOpacity
+		if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+			CATransaction.withoutAnimation {
+				if let keyPath = spec.keyPath {
+					layer.setValue(spec.value, forKeyPath: keyPath)
+				}
+				layer.setValue(spec.scale, forKeyPath: "transform.scale")
+				layer.opacity = targetOpacity
+			}
+		} else if pressEffect == .rotateClockwise {
+			if let keyPath = spec.keyPath {
+				layer.animateSpring(keyPath, to: spec.value, stiffness: 450, damping: 26.5, maxDuration: 0.45, key: "iconPressMove")
+			}
+			layer.animateSpring("transform.scale", to: spec.scale, stiffness: 450, damping: 26.5, maxDuration: 0.45, key: "iconPressScale")
+			layer.animate("opacity", to: targetOpacity, duration: 0.15, timing: .init(name: .easeInEaseOut), key: "iconPressOpacity")
+		} else {
+			let duration: CFTimeInterval = pressEffect == .scaleDown ? 0.12 : 0.15
+			let timing = CAMediaTimingFunction(name: .easeInEaseOut)
+			if let keyPath = spec.keyPath {
+				layer.animate(keyPath, to: spec.value, duration: duration, timing: timing, key: "iconPressMove")
+			}
+			layer.animate("transform.scale", to: spec.scale, duration: duration, timing: timing, key: "iconPressScale")
+			layer.animate("opacity", to: targetOpacity, duration: duration, timing: timing, key: "iconPressOpacity")
+		}
+		CATransaction.flush()
+	}
+
+	func playCheckmarkDraw() {
+		let iconView = ensureIconView()
+		let checkmarkView = ensureCheckmarkView()
+		layoutSubtreeIfNeeded()
+		syncIconLayers()
+		checkmarkTask?.cancel()
+		let animated = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+		let wasShowing = isShowingCheckmark
+		isShowingCheckmark = true
+
+		if wasShowing {
+			checkmarkView.addSymbolEffect(.drawOff, animated: false)
+		} else if let layer = iconView.layer {
+			if animated {
+				let easeIn = CAMediaTimingFunction(name: .easeIn)
+				layer.animate("transform.scale", to: CGFloat(0.08), duration: 0.11, timing: easeIn, key: "iconPressScale")
+				layer.animate("opacity", to: Float(0), duration: 0.11, timing: easeIn, key: "iconPressOpacity")
+			} else {
+				CATransaction.withoutAnimation { layer.setValue(CGFloat(1), forKeyPath: "transform.scale"); layer.opacity = 0 }
+			}
+		}
+
+		checkmarkTask = Task { @MainActor [weak self, weak iconView, weak checkmarkView] in
+			if animated {
+				try? await Task.sleep(for: .milliseconds(wasShowing ? 35 : 165))
+			}
+			guard !Task.isCancelled, let self, let iconView, let checkmarkView else { return }
+			checkmarkView.addSymbolEffect(.drawOn, options: .speed(1.8), animated: animated)
+			try? await Task.sleep(for: .milliseconds(900))
+			guard !Task.isCancelled else { return }
+			checkmarkView.addSymbolEffect(.drawOff.reversed, options: .speed(2.0), animated: animated)
+			if animated {
+				try? await Task.sleep(for: .milliseconds(140))
+			}
+			guard !Task.isCancelled else { return }
+			if let layer = iconView.layer {
+				if animated {
+					layer.animateSpring("transform.scale", from: CGFloat(0.05), to: CGFloat(1), stiffness: 630, damping: 32, maxDuration: 0.42, key: "iconPressScale")
+					layer.animate("opacity", from: Float(0), to: self.restIconOpacity, duration: 0.11, timing: .init(name: .easeOut), key: "iconPressOpacity")
+				} else {
+					CATransaction.withoutAnimation { layer.setValue(CGFloat(1), forKeyPath: "transform.scale"); layer.opacity = self.restIconOpacity }
+				}
+			}
+			self.isShowingCheckmark = false
+		}
+	}
+
+	override func mouseEntered(with _: NSEvent) {
+		isHovered = true; updateHoverFill(); onHoverChanged?(true)
+	}
+
+	override func mouseExited(with _: NSEvent) {
+		isHovered = false; updateHoverFill(); onHoverChanged?(false)
+	}
+
+	override func mouseDown(with event: NSEvent) {
+		guard isEnabled, onLongPress != nil || pressEffect != .none else { super.mouseDown(with: event); return }
+		isHighlighted = true
+		setIconPressed(true)
+		defer { isHighlighted = false; setIconPressed(false); isHovered = isMouseInside; updateHoverFill() }
+		let deadline = onLongPress != nil ? Date(timeIntervalSinceNow: 0.32) : .distantFuture
+		while let next = window?.nextEvent(matching: [.leftMouseUp, .leftMouseDragged], until: deadline, inMode: .eventTracking, dequeue: true) {
+			let inside = bounds.contains(convert(next.locationInWindow, from: nil))
+			isHighlighted = inside
+			setIconPressed(inside)
+			if next.type == .leftMouseUp {
+				setIconPressed(false)
+				if inside {
+					sendAction(action, to: target)
+				}
+				return
+			}
+		}
+		if let onLongPress, isMouseInside {
+			setIconPressed(false)
+			onLongPress()
+		}
+	}
+}
+
+@MainActor
+final class PinnedExtensionsBarView: NSStackView {
+	private var buttons: [(id: UUID, button: HoverIconButton)] = []
+
+	override init(frame frameRect: NSRect) {
+		super.init(frame: frameRect)
+		orientation = .horizontal; spacing = 2; alignment = .centerY; distribution = .gravityAreas
+		setHuggingPriority(.required, for: .horizontal)
+		isHidden = true
+	}
+
+	@available(*, unavailable) required init?(coder _: NSCoder) {
+		fatalError("init(coder:) is unavailable")
+	}
+
+	func update(
+		extensionManager: ExtensionManager?, profileID: UUID, activeTabID: UUID?, isVisible: Bool = true,
+		cornerRadius: CGFloat = 6, buttonSize: CGSize = CGSize(width: 24, height: 24),
+		hoverFill: NSColor, fallbackTint: NSColor,
+		onOpenSidebar: (@MainActor (UUID) -> Void)? = nil,
+		onTrigger: @escaping @MainActor (UUID, HoverIconButton) -> Void
+	) {
+		guard isVisible, let extensionManager else {
+			if !buttons.isEmpty {
+				clearArrangedSubviews(); buttons.removeAll()
+			}
+			isHidden = true
+			return
+		}
+		let pinned = extensionManager.toolbarItems(for: profileID, activeTabID: activeTabID, pinnedOnly: true)
+		isHidden = pinned.isEmpty
+		if pinned.map(\.id) == buttons.map(\.id) {
+			for (entry, item) in zip(buttons, pinned) {
+				Self.configure(entry.button, item: item, hoverFill: hoverFill, fallbackTint: fallbackTint)
+			}
+			return
+		}
+		clearArrangedSubviews()
+		buttons.removeAll(keepingCapacity: true)
+		for item in pinned {
+			let btn = HoverIconButton(cornerRadius: cornerRadius)
+			btn.configureIcon(pointSize: 12.5, weight: .regular, size: nil) { [weak btn] in
+				if let btn {
+					onTrigger(item.id, btn)
+				}
+			}
+			btn.imageScaling = .scaleProportionallyDown
+			btn.snp.makeConstraints { $0.width.equalTo(buttonSize.width); $0.height.equalTo(buttonSize.height) }
+			Self.configure(btn, item: item, hoverFill: hoverFill, fallbackTint: fallbackTint)
+			btn.contextMenuProvider = { [weak extensionManager] in
+				let menu = NSMenu()
+				menu.addAction("Unpin from Address Bar") { extensionManager?.setPinned(item.id, isPinned: false) }
+				if item.hasOptionsPage {
+					menu.addAction("Options…") { _ = extensionManager?.openOptionsPage(for: item.id) }
+				}
+				if item.hasSidebar, let onOpenSidebar {
+					menu.addAction("Open Side Panel") { onOpenSidebar(item.id) }
+				}
+				menu.addItem(.separator())
+				menu.addAction("Manage Extensions…") { AppAction.showExtensionsSettings.send() }
+				return menu
+			}
+			addArrangedSubview(btn)
+			buttons.append((item.id, btn))
+		}
+	}
+
+	private static func configure(_ button: HoverIconButton, item: ExtensionToolbarItem, hoverFill: NSColor, fallbackTint: NSColor) {
+		button.toolTip = item.label
+		button.hoverFill = hoverFill
+		if let icon = item.icon?.copy() as? NSImage {
+			icon.size = NSSize(width: 14, height: 14)
+			button.image = icon
+			button.contentTintColor = nil
+		} else {
+			button.image = NSImage(systemSymbolName: "puzzlepiece.extension", accessibilityDescription: item.label)
+			button.contentTintColor = fallbackTint
+		}
+	}
+}
+
+@MainActor
+struct TrafficLightBarAligner {
+	var topConstraint: Constraint?
+	var leadingConstraint: Constraint?
+	var lastTop: CGFloat
+	var lastLeading: CGFloat
+
+	init(initialTop: CGFloat, initialLeading: CGFloat) {
+		lastTop = initialTop
+		lastLeading = initialLeading
+	}
+
+	mutating func align(in view: NSView, barHeight: CGFloat, minTop: CGFloat, leadingGap: CGFloat) {
+		guard let window = view.window, let close = window.standardWindowButton(.closeButton),
+		      view.bounds.height > 0, close.bounds.height > 0 else { return }
+		let top = max(minTop, round(view.bounds.height - view.convert(close.bounds, from: close).midY - barHeight / 2))
+		if abs(top - lastTop) > 0.5 {
+			lastTop = top
+			topConstraint?.update(offset: top)
+		}
+		if let zoom = window.standardWindowButton(.zoomButton), zoom.bounds.width > 0 {
+			let leading = max(78, round(view.convert(zoom.bounds, from: zoom).maxX + leadingGap))
+			if abs(leading - lastLeading) > 0.5 {
+				lastLeading = leading
+				leadingConstraint?.update(offset: leading)
+			}
+		}
+	}
+}
+
+private nonisolated(unsafe) var controlActionKey: UInt8 = 0
+
+@MainActor
+private final class ActionClosure: NSObject {
+	let handler: @MainActor () -> Void
+	init(_ handler: @escaping @MainActor () -> Void) {
+		self.handler = handler
+	}
+
+	@objc func invoke() {
+		handler()
+	}
+}
+
+@MainActor
+private final class ShareSubmenuDelegate: NSObject, NSMenuDelegate {
+	static let menuSelector = NSSelectorFromString("menu")
+	private let picker: NSSharingServicePicker
+	private var populated = false
+
+	init(picker: NSSharingServicePicker) {
+		self.picker = picker
+	}
+
+	func menuNeedsUpdate(_ menu: NSMenu) {
+		guard !populated else { return }
+		populated = true
+		guard let source = picker.perform(Self.menuSelector)?.takeUnretainedValue() as? NSMenu else { return }
+		let items = source.items
+		source.removeAllItems()
+		for item in items {
+			menu.addItem(item)
+		}
+	}
+}
+
+@MainActor
+extension NSControl {
+	func onAction(_ handler: @escaping @MainActor () -> Void) {
+		let box = ActionClosure(handler)
+		target = box; action = #selector(ActionClosure.invoke)
+		objc_setAssociatedObject(self, &controlActionKey, box, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+	}
+}
+
+@MainActor
+extension NSMenu {
+	@discardableResult
+	func addAction(_ title: String, handler: @escaping @MainActor () -> Void) -> NSMenuItem {
+		let item = NSMenuItem.makeAction(title, handler: handler)
+		addItem(item)
+		return item
+	}
+
+	@discardableResult
+	func addShareMenuItem(for items: [Any], enabled: Bool = true) -> NSMenuItem {
+		let item = NSMenuItem.makeShareItem(for: items, enabled: enabled)
+		addItem(item)
+		return item
+	}
+}
+
+@MainActor
+extension NSMenuItem {
+	static func makeAction(
+		_ title: String,
+		symbol: String? = nil,
+		enabled: Bool = true,
+		handler: @escaping @MainActor () -> Void
+	) -> NSMenuItem {
+		let box = ActionClosure(handler)
+		let item = NSMenuItem(title: title, action: #selector(ActionClosure.invoke), keyEquivalent: "")
+		item.target = box
+		item.isEnabled = enabled
+		if let symbol {
+			item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+		}
+		objc_setAssociatedObject(item, &controlActionKey, box, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+		return item
+	}
+
+	static func makeShareItem(for items: [Any], enabled: Bool = true) -> NSMenuItem {
+		let item = NSMenuItem(title: "Share", action: nil, keyEquivalent: "")
+		item.image = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: "Share")
+		guard enabled, !items.isEmpty else {
+			item.isEnabled = false
+			return item
+		}
+		let picker = NSSharingServicePicker(items: items)
+		guard picker.responds(to: ShareSubmenuDelegate.menuSelector) else {
+			let fallback = picker.standardShareMenuItem
+			fallback.title = "Share"
+			return fallback
+		}
+		let submenu = NSMenu(title: "Share")
+		let delegate = ShareSubmenuDelegate(picker: picker)
+		submenu.delegate = delegate
+		objc_setAssociatedObject(submenu, &controlActionKey, delegate, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+		item.submenu = submenu
+		return item
+	}
+
+	func setVisibleImage(_ image: NSImage?, size: NSSize? = nil) {
+		guard let image else { self.image = nil; return }
+		if let size, image.size != size {
+			let rendered = NSImage(size: size, flipped: false) { image.draw(in: $0); return true }
+			rendered.isTemplate = image.isTemplate
+			self.image = rendered
+		} else {
+			self.image = image
+		}
+		preferredImageVisibility = .visible
+	}
+}
+
+@MainActor
+extension NSAlert {
+	static func make(
+		title: String, message: String = "", style: Style = .informational,
+		buttons: [String] = ["OK"], destructiveFirst: Bool = false, accessoryView: NSView? = nil
+	) -> NSAlert {
+		let alert = NSAlert()
+		alert.alertStyle = style; alert.messageText = title; alert.informativeText = message; alert.accessoryView = accessoryView
+		buttons.forEach { alert.addButton(withTitle: $0) }
+		if destructiveFirst {
+			alert.buttons.first?.hasDestructiveAction = true
+		}
+		if buttons.count > 1, alert.buttons.last?.keyEquivalent.isEmpty == true {
+			alert.buttons.last?.keyEquivalent = "\u{1b}"
+		}
+		return alert
+	}
+
+	static func confirm(
+		title: String, message: String = "", style: Style = .informational,
+		buttons: [String] = ["OK"], destructiveFirst: Bool = false, accessoryView: NSView? = nil, in window: NSWindow?
+	) async -> Bool {
+		await make(title: title, message: message, style: style, buttons: buttons, destructiveFirst: destructiveFirst, accessoryView: accessoryView).confirm(in: window)
+	}
+
+	func run(in window: NSWindow?) async -> NSApplication.ModalResponse {
+		window != nil ? await beginSheetModal(for: window!) : runModal()
+	}
+
+	func confirm(in window: NSWindow?) async -> Bool {
+		await run(in: window) == .alertFirstButtonReturn
+	}
+
+	func present(in window: NSWindow?, allowModalFallback: Bool = true, onConfirm: @escaping @MainActor () -> Void) {
+		guard window != nil || allowModalFallback else { return }
+		Task {
+			@MainActor in if await confirm(in: window) {
+				onConfirm()
+			}
+		}
+	}
+
+	static func promptText(
+		title: String, initial: String = "", placeholder: String? = nil, confirmTitle: String,
+		in window: NSWindow?, allowModalFallback: Bool = true, onConfirm: @escaping @MainActor (String) -> Void
+	) {
+		let field = NSTextField(string: initial)
+		field.placeholderString = placeholder
+		field.frame = NSRect(x: 0, y: 0, width: 220, height: 24)
+		let alert = make(title: title, buttons: [confirmTitle, "Cancel"], accessoryView: field)
+		alert.layout()
+		alert.window.initialFirstResponder = field
+		alert.present(in: window, allowModalFallback: allowModalFallback) { onConfirm(field.stringValue) }
+	}
+}
+
+@MainActor
+extension NSSavePanel {
+	func presentModal(in window: NSWindow?) async -> NSApplication.ModalResponse {
+		window != nil ? await beginSheetModal(for: window!) : runModal()
+	}
+}
+
+@MainActor
+extension SFCertificatePanel {
+	@discardableResult
+	static func presentCertificate(trust: SecTrust, host: String, in window: NSWindow) -> Bool {
+		guard let panel = shared() else { return false }
+		panel.setPolicies(SecPolicyCreateSSL(true, host as CFString))
+		panel.beginSheet(for: window, modalDelegate: nil, didEnd: nil, contextInfo: nil, trust: trust, showGroup: true)
+		return true
+	}
+}
+
+@MainActor
+extension NSWindowController {
+	func present(activate: Bool = true) {
+		@Dependency(\.context) var context
+		if context == .test {
+			if let window {
+				window.alphaValue = 0
+				window.ignoresMouseEvents = true
+				window.orderBack(nil)
+			}
+			return
+		}
+		showWindow(nil)
+		window?.makeKeyAndOrderFront(nil)
+		if activate {
+			NSApp.activate()
+		}
+	}
+}
+
+@MainActor
+extension NSWindow {
+	func restoreAutosavedFrame(named name: String) {
+		setFrameAutosaveName(name)
+		if frame.origin == .zero {
+			center()
+		}
+	}
+
+	@discardableResult
+	func focus(_ view: NSView?) -> Bool {
+		guard let view, view.window === self, !view.isHiddenOrHasHiddenAncestor else { return false }
+		return makeFirstResponder(view)
+	}
+}
+
+@MainActor
+extension BrowserStore {
+	func openChromeWebStore(profileID: UUID) {
+		guard let url = URL(string: "https://\(ChromeWebStore.host)") else { return }
+		_ = openTab(url: url, kind: .today, in: preferredSpace(for: profileID)?.id, select: true)
+		AppAction.showMainWindow.send()
+	}
+}
+
+@MainActor
+extension NSTableView {
+	func dequeueCell<T: NSView>(_ identifier: NSUserInterfaceItemIdentifier, make: () -> T) -> T {
+		if let existing = makeView(withIdentifier: identifier, owner: nil) as? T {
+			return existing
+		}
+		let created = make(); created.identifier = identifier; return created
+	}
+}
+
+@MainActor
+extension NSButton {
+	func configureIcon(
+		symbol: String? = nil, pointSize: CGFloat = 12, weight: NSFont.Weight = .medium,
+		tint: NSColor? = nil, tooltip: String? = nil, size: CGFloat? = 24,
+		onAction handler: (@MainActor () -> Void)? = nil
+	) {
+		isBordered = false; imagePosition = .imageOnly
+		if let symbol {
+			image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+		}
+		symbolConfiguration = .init(pointSize: pointSize, weight: weight)
+		if let tint {
+			contentTintColor = tint
+		}
+		if let tooltip {
+			toolTip = tooltip
+		}
+		if let handler {
+			onAction(handler)
+		}
+		if let size {
+			snp.makeConstraints { $0.size.equalTo(size) }
+		}
+	}
+
+	func setReloadIcon(isLoading: Bool) {
+		image = NSImage(systemSymbolName: isLoading ? "xmark" : "arrow.clockwise", accessibilityDescription: isLoading ? "Stop" : "Reload")
+		(self as? HoverIconButton)?.isPressEffectSuppressed = isLoading
+	}
+}
+
+@MainActor
+extension NSPasteboard {
+	static func copyString(_ string: String) {
+		general.clearContents(); general.setString(string, forType: .string)
+	}
+}
+
+@MainActor
+extension NSPopover {
+	static func showSwiftUI<Content: View>(
+		_ content: Content,
+		width: CGFloat? = nil,
+		maxHeight: CGFloat = 640,
+		relativeTo rect: NSRect? = nil,
+		of view: NSView,
+		preferredEdge: NSRectEdge = .minY,
+		delegate: (any NSPopoverDelegate)? = nil
+	) -> NSPopover {
+		let popover = NSPopover()
+		popover.behavior = .transient
+		popover.delegate = delegate
+		let hosting = NSHostingController(rootView: content)
+		if let width {
+			hosting.sizingOptions = .preferredContentSize
+			hosting.preferredContentSize = hosting.sizeThatFits(in: CGSize(width: width, height: maxHeight))
+			popover.contentSize = hosting.preferredContentSize
+		}
+		popover.contentViewController = hosting
+		popover.show(relativeTo: rect ?? view.bounds, of: view, preferredEdge: preferredEdge)
+		if let sharingType = view.window?.sharingType {
+			popover.contentViewController?.view.window?.sharingType = sharingType
+		}
+		return popover
+	}
+}
+
+@MainActor
+final class LoadingProgressBarView: NSView {
+	enum Edge { case top, bottom }
+	private let fillLayer = CALayer()
+	private var progress: Double = 0
+
+	override init(frame frameRect: NSRect) {
+		super.init(frame: frameRect)
+		wantsLayer = true; isHidden = true; layer?.addSublayer(fillLayer)
+	}
+
+	@available(*, unavailable) required init?(coder _: NSCoder) {
+		fatalError("init(coder:) is unavailable")
+	}
+
+	override func layout() {
+		super.layout(); syncFillFrame()
+	}
+
+	func install(along edge: Edge = .bottom, of container: NSView) {
+		container.addSubview(self)
+		snp.makeConstraints {
+			$0.leading.trailing.equalToSuperview()
+			if edge == .top {
+				$0.top.equalToSuperview()
+			} else {
+				$0.bottom.equalToSuperview()
+			}
+			$0.height.equalTo(2)
+		}
+	}
+
+	func setColor(_ color: NSColor) {
+		CATransaction.withoutAnimation { fillLayer.backgroundColor = color.cgColor }
+	}
+
+	func update(isLoading: Bool, progress: Double) {
+		self.progress = max(0, min(1, progress))
+		isHidden = !isLoading || self.progress <= 0.01
+		syncFillFrame()
+	}
+
+	func bind(to webView: MosaicWebView, onLoadingChanged: (@MainActor (Bool) -> Void)? = nil) -> [NSKeyValueObservation] {
+		[
+			webView.observeOnMain(\.isLoading) { [weak self] view, _, _ in
+				self?.update(isLoading: view.isLoading, progress: view.estimatedProgress)
+				onLoadingChanged?(view.isLoading)
+			},
+			webView.observeOnMain(\.estimatedProgress) { [weak self] view, _, _ in
+				self?.update(isLoading: view.isLoading, progress: view.estimatedProgress)
+			},
+		]
+	}
+
+	private func syncFillFrame() {
+		CATransaction.withoutAnimation { fillLayer.frame = CGRect(x: 0, y: 0, width: bounds.width * CGFloat(progress), height: bounds.height) }
+	}
+}

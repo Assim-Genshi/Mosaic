@@ -1,0 +1,493 @@
+import AppKit
+import Sharing
+import Dependencies
+import SwiftNavigation
+import Carbon.HIToolbox
+
+@MainActor
+final class AppSession {
+	let runtime: MosaicEngineRuntime
+	let store: BrowserStore
+	let pool: WebTabPool
+	let adblockManager: AdblockManager
+	let extensionManager: ExtensionManager
+	let webNotificationManager: WebNotificationManager
+	let mcpController: MCPBridgeController
+	let updater: AppUpdater
+	let mainWindowController: MainWindowController
+	var privateWindows: [MainWindowController] = []
+
+	private var settingsWindowController: MosaicSettingsWindowController?
+	private var isStarted = false
+	@SharedReader(.mcpEnabled) private var mcpEnabled
+
+	init() {
+		let runtime = MosaicEngineRuntime()
+		let store = BrowserStore()
+		let pool = WebTabPool(store: store, runtime: runtime)
+		let adblockManager = AdblockManager()
+		let extensionManager = ExtensionManager(
+			dataStoreProvider: { [runtime] in runtime.dataStore(for: $0, isPrivate: false) }
+		)
+		let webNotificationManager = WebNotificationManager(store: store)
+		let mcpController = MCPBridgeController(store: store)
+		let updater = AppUpdater()
+
+		runtime.extensionManager = extensionManager
+		runtime.notificationManager = webNotificationManager
+
+		let mainWindowController = MainWindowController(
+			store: store, pool: pool, adblockManager: adblockManager,
+			mcpController: mcpController, updater: updater
+		)
+
+		self.runtime = runtime
+		self.store = store
+		self.pool = pool
+		self.adblockManager = adblockManager
+		self.extensionManager = extensionManager
+		self.webNotificationManager = webNotificationManager
+		self.mcpController = mcpController
+		self.updater = updater
+		self.mainWindowController = mainWindowController
+
+		store.onProfileDeleted = { [weak extensionManager, runtime] profileID in
+			extensionManager?.removeProfile(profileID)
+			runtime.releasePersistentDataStore(for: profileID)
+		}
+		adblockManager.onRuleListsChanged = { [weak self] lists, generation in
+			guard let self else { return }
+			self.runtime.updateContentRuleLists(lists, generation: generation)
+			([self.mainWindowController] + self.privateWindows).forEach { $0.syncContentRuleListsForAllWebViews() }
+		}
+		runtime.onOpenInMosaicLite = { [weak mainWindowController] url in
+			mainWindowController?.openMosaicLite(url: url)
+		}
+		runtime.onOpenInIncognitoWindow = { [weak self] url in
+			let refFrame = (NSApp.keyWindow?.windowController as? MainWindowController)?.window?.frame
+			self?.openPrivateWindow(url: url, referenceFrame: refFrame)
+		}
+		webNotificationManager.hostWindowProvider = { [weak mainWindowController] in
+			NSApp.keyWindow?.windowController is BrowserWindowController ? NSApp.keyWindow : mainWindowController?.window
+		}
+		webNotificationManager.onFocusWebView = { [weak mainWindowController] target in
+			if mainWindowController?.focusWebView(target) == true {
+				NSApp.activate()
+			}
+		}
+	}
+
+	func start() {
+		guard !isStarted else { return }
+		isStarted = true
+		runtime.warmInitialProcess()
+		adblockManager.start()
+		extensionManager.start()
+		if mcpEnabled {
+			mcpController.start()
+		}
+		updater.start()
+		mainWindowController.start()
+	}
+
+	func ensureSettingsWindowController() -> MosaicSettingsWindowController {
+		if let existing = settingsWindowController {
+			return existing
+		}
+		let controller = MosaicSettingsWindowController(
+			store: store, adblockManager: adblockManager, extensionManager: extensionManager, mcpController: mcpController
+		)
+		settingsWindowController = controller
+		return controller
+	}
+
+	func openPrivateWindow(url: URL? = nil, referenceFrame: NSRect? = nil) {
+		let privateStore = BrowserStore.makePrivate(searchEngine: store.searchEngine)
+		let controller = MainWindowController(
+			store: privateStore, pool: WebTabPool(store: privateStore, runtime: runtime), adblockManager: adblockManager,
+			extensionProfileID: store.activeProfile?.id,
+			initialFrame: referenceFrame ?? mainWindowController.window?.frame,
+			cascadeOffset: CGFloat((privateWindows.count + 1) % 6) * 24
+		)
+		controller.onClosed = { [weak self] closed in
+			guard let self else { return }
+			self.privateWindows.removeAll { $0 === closed }
+			if self.privateWindows.isEmpty {
+				DownloadManager.shared.clearPrivateDownloads()
+			}
+		}
+		privateWindows.append(controller)
+		if let url {
+			_ = privateStore.openTab(url: url, kind: .today, select: true)
+			controller.present()
+		} else {
+			controller.present()
+			controller.presentCommandPalette(mode: .newTab)
+		}
+	}
+
+	func stop() {
+		isStarted = false
+		updater.stop()
+		mcpController.stop()
+		adblockManager.stop()
+		extensionManager.stop()
+		mainWindowController.stop()
+		privateWindows.forEach { $0.stop() }
+		privateWindows.removeAll()
+		DownloadManager.shared.clearPrivateDownloads()
+	}
+}
+
+@MainActor
+public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+	public static func main() {
+		prepareDependencies { try! $0.bootstrapDatabase() }
+		let app = NSApplication.shared
+		let delegate = MosaicAppDelegate()
+		app.delegate = delegate
+		app.setActivationPolicy(.regular)
+		withExtendedLifetime(delegate) { app.run() }
+	}
+
+	private var session: AppSession?
+	private var menuController: MainMenuController?
+	private var pendingExternalURLs: [URL] = []
+	private var isConfirmingTermination = false
+	private var mosaicLiteHotKey: GlobalMosaicLiteHotKey?
+	private var hotKeyObservation: ObserveToken?
+
+	@SharedReader(.mosaicLiteGlobalShortcut) private var mosaicLiteGlobalShortcut
+	@SharedReader(.mosaicLiteExternalLinks) private var mosaicLiteExternalLinks
+	@Shared(.warnBeforeQuitting) private var warnBeforeQuitting
+	@SharedReader(.encryptedDNSProvider) private var encryptedDNSProvider
+	@SharedReader(.customDoHURL) private var customDoHURL
+
+	private var keyBrowserWindowController: BrowserWindowController? {
+		(NSApp.keyWindow?.windowController ?? NSApp.keyWindow?.parent?.windowController) as? BrowserWindowController
+	}
+
+	private var keyMainWindowController: MainWindowController? {
+		keyBrowserWindowController as? MainWindowController
+	}
+
+	private var activePersistentProfileID: UUID? {
+		keyBrowserWindowController?.persistentProfileID ?? session?.store.activeProfile?.id ?? session?.store.profiles.first?.id
+	}
+
+	public func applicationDidFinishLaunching(_: Notification) {
+		PrivacyNetwork.configureDefaultEncryptedDNS(provider: encryptedDNSProvider, customURLString: customDoHURL)
+
+		let session = AppSession()
+		self.session = session
+		session.start()
+
+		let menuController = MainMenuController { [weak self] in self?.makeMenuContext(for: $0) ?? MainMenuContext() }
+		self.menuController = menuController
+		menuController.install()
+
+		session.mainWindowController.present()
+		session.mainWindowController.performLaunchCeremony(session.updater.evaluateLaunchCeremony())
+		installGlobalHotKey(for: session.mainWindowController)
+
+		pendingExternalURLs.forEach(openExternalURL)
+		pendingExternalURLs.removeAll()
+	}
+
+	private func installGlobalHotKey(for mainWindow: MainWindowController) {
+		let hotKey = GlobalMosaicLiteHotKey { [weak mainWindow] in mainWindow?.openMosaicLite(url: nil) }
+		mosaicLiteHotKey = hotKey
+		hotKeyObservation = observe { [weak self, weak hotKey] in
+			guard let self, let hotKey else { return }
+			hotKey.setEnabled(self.mosaicLiteGlobalShortcut)
+		}
+	}
+
+	private func stopSession(_ session: AppSession) {
+		hotKeyObservation?.cancel()
+		hotKeyObservation = nil
+		mosaicLiteHotKey?.unregister()
+		mosaicLiteHotKey = nil
+		session.stop()
+	}
+
+	public func application(_: NSApplication, open urls: [URL]) {
+		let webURLs = urls.filter { $0.isHTTPOrHTTPS || $0.isFileURL }
+		guard session != nil else { pendingExternalURLs.append(contentsOf: webURLs); return }
+		webURLs.forEach(openExternalURL)
+	}
+
+	private func openExternalURL(_ url: URL) {
+		guard let session else { return }
+		if mosaicLiteExternalLinks {
+			session.mainWindowController.openMosaicLite(url: url)
+		} else {
+			_ = session.store.openTab(url: url, kind: .today, select: true)
+			session.mainWindowController.present()
+		}
+	}
+
+	public func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool {
+		false
+	}
+
+	public func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+		if !flag {
+			session?.mainWindowController.showWindow(nil)
+		}
+		return true
+	}
+
+	private func liveDelegatesForTermination(in session: AppSession) -> [MosaicWebViewDelegate] {
+		let front = (keyBrowserWindowController as? AuxiliaryBrowserWindowController).map { [$0.webDelegate] }
+			?? keyMainWindowController?.liveDelegatesForUnload() ?? []
+		return (front + session.mainWindowController.liveDelegatesForUnload() + session.privateWindows.flatMap { $0.liveDelegatesForUnload() })
+			.filter { !$0.canSkipBeforeUnloadCheck }
+	}
+
+	static func makeQuitConfirmationAlert() -> NSAlert {
+		NSAlert.make(
+			title: "Are you sure you want to quit Mosaic?",
+			style: .warning,
+			buttons: ["Quit", "Quit, and don't ask again", "Cancel"]
+		)
+	}
+
+	func handleQuitConfirmationResponse(_ response: NSApplication.ModalResponse) -> Bool {
+		switch response {
+			case .alertFirstButtonReturn:
+				return true
+			case .alertSecondButtonReturn:
+				$warnBeforeQuitting.withLock { $0 = false }
+				return true
+			default:
+				return false
+		}
+	}
+
+	public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+		guard let session else { return .terminateNow }
+		guard !isConfirmingTermination else { return .terminateLater }
+		if warnBeforeQuitting, !session.updater.isRestartingForUpdate, session.mainWindowController.hasVisibleWindows || !session.privateWindows.isEmpty {
+			if !handleQuitConfirmationResponse(Self.makeQuitConfirmationAlert().runModal()) {
+				return .terminateCancel
+			}
+		}
+		let delegates = liveDelegatesForTermination(in: session)
+		let needsTabFlush = session.pool.liveTabCount > 0
+		let needsProcessShutdown = session.extensionManager.nativeMessaging.hasPendingProcesses
+		guard !delegates.isEmpty || needsTabFlush || needsProcessShutdown else {
+			stopSession(session)
+			session.updater.installStagedUpdateOnQuitIfNeeded()
+			return .terminateNow
+		}
+		isConfirmingTermination = true
+		Task { @MainActor [weak self] in
+			defer { self?.isConfirmingTermination = false }
+			if !delegates.isEmpty, !(await MosaicWebViewDelegate.confirmAllUnload(of: delegates)) {
+				sender.reply(toApplicationShouldTerminate: false)
+				return
+			}
+			self?.stopSession(session)
+			if needsTabFlush || needsProcessShutdown {
+				async let flushTabs: Void = {
+					if needsTabFlush {
+						await session.pool.flushAllStates()
+					}
+				}()
+				async let reapProcesses: Void = {
+					if needsProcessShutdown {
+						await session.extensionManager.nativeMessaging.shutdownAndWait(timeout: .milliseconds(400))
+					}
+				}()
+				_ = await (flushTabs, reapProcesses)
+			}
+			session.updater.installStagedUpdateOnQuitIfNeeded()
+			sender.reply(toApplicationShouldTerminate: true)
+		}
+		return .terminateLater
+	}
+
+	// MARK: - Responder Actions
+
+	@objc func performAppAction(_ sender: Any?) {
+		guard let action = AppAction(sender: sender), let session else { return }
+		switch action {
+			case .newMosaicLite: session.mainWindowController.openMosaicLite(url: nil)
+			case .newPrivateWindow: session.openPrivateWindow(referenceFrame: (keyMainWindowController ?? session.mainWindowController).window?.frame)
+			case .showMainWindow: session.mainWindowController.present()
+			case .showDownloads: DownloadManager.shared.showDefaultFolder()
+			case .toggleStayOnTop:
+				if let win = NSApp.keyWindow {
+					win.level = win.level == .floating ? .normal : .floating
+				}
+			case .newProfile:
+				NSAlert.promptText(title: "New Profile", placeholder: "Profile name", confirmTitle: "Create", in: NSApp.keyWindow ?? session.mainWindowController.window) { raw in
+					if let name = raw.nonEmptyTrimmed {
+						_ = session.store.createProfile(name: name)
+					}
+				}
+			case .showHistory:
+				session.mainWindowController.present()
+				session.mainWindowController.presentCommandPalette(mode: .history)
+			case .clearHistory:
+				if let pid = activePersistentProfileID {
+					confirmClearHistory(for: pid, in: NSApp.keyWindow ?? session.mainWindowController.window, store: session.store)
+				}
+			case .openChromeWebStore:
+				if let pid = activePersistentProfileID {
+					session.store.openChromeWebStore(profileID: pid)
+				}
+			case .showExtensionsSettings: session.ensureSettingsWindowController().show(tab: .extensions)
+			case .showSettings: session.ensureSettingsWindowController().show()
+			case .smartUndo:
+				if let target = NSApp.validatedTarget(forAction: Selector(("undo:"))) {
+					NSApp.sendAction(Selector(("undo:")), to: target, from: sender)
+				} else if keyMainWindowController?.store.undoStack.isEmpty == false {
+					keyMainWindowController?.handleMainAction(.reopenClosedTab)
+				}
+		}
+	}
+
+	@objc func performMainAction(_ sender: Any?) {
+		guard MainAction(sender: sender) == .newTab, let main = session?.mainWindowController else { return }
+		main.present()
+		main.handleMainAction(.newTab)
+	}
+
+	@objc func performPageAction(_ sender: Any?) {
+		guard PageAction(sender: sender) == .focusAddress, let main = session?.mainWindowController else { return }
+		main.present()
+		main.presentCommandPalette(mode: .openLocation)
+	}
+
+	@objc func selectSpaceByTag(_ sender: Any?) {
+		guard let main = session?.mainWindowController else { return }
+		main.present()
+		main.selectSpaceByTag(sender)
+	}
+
+	@objc func triggerExtensionFromMenu(_ sender: NSMenuItem) {
+		guard let extID = sender.representedObject as? UUID,
+		      let targetWin = keyMainWindowController ?? session?.mainWindowController,
+		      let profileID = targetWin.store.activeProfile?.id else { return }
+		if targetWin.window?.isVisible != true {
+			targetWin.present()
+		}
+		targetWin.sidebarController.triggerExtension(extID, profileID: profileID)
+	}
+
+	private func confirmClearHistory(for profileID: UUID, in window: NSWindow?, store: BrowserStore) {
+		let name = store.profiles[id: profileID]?.name ?? "this profile"
+		NSAlert.make(
+			title: "Clear Browsing History?",
+			message: "This will permanently delete all browsing history for \"\(name)\".",
+			style: .warning, buttons: ["Clear History", "Cancel"], destructiveFirst: true
+		).present(in: window) { store.clearHistory(for: profileID) }
+	}
+
+	private func makeMenuContext(for kind: MainMenuKind) -> MainMenuContext {
+		var ctx = MainMenuContext()
+		switch kind {
+			case .file, .view:
+				ctx.hasOpenTab = keyMainWindowController?.hasOpenTab ?? false
+				if let browserWin = keyBrowserWindowController {
+					ctx.hasOpenPage = browserWin.activeTargetWebView != nil
+					ctx.activePageURL = browserWin.activePageURL
+				}
+			case .spaces:
+				if let mainWin = keyMainWindowController {
+					ctx.isPrivate = mainWin.isPrivate
+					ctx.spaces = mainWin.isPrivate ? [] : mainWin.store.spaces.elements
+					ctx.activeSpaceID = mainWin.store.activeSpaceID
+				} else if let store = session?.store {
+					ctx.spaces = store.spaces.elements
+					ctx.activeSpaceID = store.activeSpaceID
+				}
+			case .extensions:
+				ctx.isPrivate = keyMainWindowController?.isPrivate ?? false
+				if let extensionManager = session?.extensionManager, let profileID = activePersistentProfileID {
+					ctx.extensions = extensionManager.installed
+						.filter { $0.profileID == profileID && (!ctx.isPrivate || $0.allowInPrivate) }
+						.map { MainMenuExtensionEntry(id: $0.id, name: $0.name, icon: extensionManager.icon(for: $0.id, size: CGSize(width: 16, height: 16))) }
+				}
+		}
+		return ctx
+	}
+
+	public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+		switch menuItem.action {
+			case MainAction.selector: return MainAction(sender: menuItem) == .newTab
+			case PageAction.selector: return PageAction(sender: menuItem) == .focusAddress
+			case #selector(selectSpaceByTag(_:)): return session.map { (0..<$0.store.spaces.count).contains(menuItem.tag) } ?? false
+			case #selector(triggerExtensionFromMenu(_:)):
+				return (menuItem.representedObject as? UUID).flatMap { session?.extensionManager.installed[id: $0]?.isEnabled } ?? false
+			case AppAction.selector:
+				guard let action = AppAction(sender: menuItem) else { return false }
+				switch action {
+					case .smartUndo:
+						if NSApp.validatedTarget(forAction: Selector(("undo:"))) != nil {
+							menuItem.title = "Undo"; return true
+						}
+						if keyMainWindowController?.store.undoStack.isEmpty == false {
+							menuItem.title = "Undo Close Tab"; return true
+						}
+						menuItem.title = "Undo"
+						return false
+					case .toggleStayOnTop:
+						menuItem.state = NSApp.keyWindow?.level == .floating ? .on : .off
+						return NSApp.keyWindow != nil
+					case .clearHistory, .openChromeWebStore: return activePersistentProfileID != nil
+					case .newProfile, .showHistory: return session != nil
+					default: return true
+				}
+			default: return true
+		}
+	}
+}
+
+@MainActor
+fileprivate final class GlobalMosaicLiteHotKey {
+	private static let signature: OSType = 0x4D53_4C54 // 'MSLT'
+	private static let identifier: UInt32 = 1
+
+	private var eventHandlerRef: EventHandlerRef?
+	private var hotKeyRef: EventHotKeyRef?
+	private let onTrigger: @MainActor () -> Void
+
+	init(onTrigger: @escaping @MainActor () -> Void) {
+		self.onTrigger = onTrigger
+	}
+
+	isolated deinit { unregister() }
+
+	func setEnabled(_ enabled: Bool) {
+		enabled ? register() : unregister()
+	}
+
+	private func register() {
+		guard hotKeyRef == nil else { return }
+		if eventHandlerRef == nil {
+			var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+			InstallEventHandler(GetApplicationEventTarget(), { _, event, userData in
+				guard let event, let userData else { return noErr }
+				var hotKeyID = EventHotKeyID()
+				let status = GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &hotKeyID)
+				guard status == noErr, hotKeyID.signature == GlobalMosaicLiteHotKey.signature, hotKeyID.id == GlobalMosaicLiteHotKey.identifier else { return noErr }
+				let holder = Unmanaged<GlobalMosaicLiteHotKey>.fromOpaque(userData).takeUnretainedValue()
+				MainActor.assumeIsolated { holder.onTrigger() }
+				return noErr
+			}, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &eventHandlerRef)
+		}
+		RegisterEventHotKey(UInt32(kVK_ANSI_N), UInt32(cmdKey | optionKey), EventHotKeyID(signature: Self.signature, id: Self.identifier), GetApplicationEventTarget(), 0, &hotKeyRef)
+	}
+
+	func unregister() {
+		if let ref = hotKeyRef {
+			UnregisterEventHotKey(ref); hotKeyRef = nil
+		}
+		if let handler = eventHandlerRef {
+			RemoveEventHandler(handler); eventHandlerRef = nil
+		}
+	}
+}
