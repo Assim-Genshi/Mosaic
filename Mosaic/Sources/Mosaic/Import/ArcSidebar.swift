@@ -37,21 +37,53 @@ enum ArcImportError: Error, LocalizedError, Equatable, Sendable {
 enum ArcSidebar: Sendable {
 	static let defaultProfileID = "Default"
 
-	static func parse(_ data: Data) throws -> [ArcSidebarProfile] {
+	static func parse(
+		_ data: Data,
+		localProfileDirectories: Set<String>? = nil
+	) throws -> [ArcSidebarProfile] {
 		guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-		      let containers = (root["sidebar"] as? [String: Any])?["containers"] as? [[String: Any]]
+		      let rawContainers = (root["sidebar"] as? [String: Any])?["containers"] as? [Any]
 		else { throw ArcImportError.invalidSidebarData }
 
-		guard let container = containers.first(where: {
-			$0["spaces"] != nil || $0["items"] != nil || $0["topAppsContainerIDs"] != nil
-		}) else { return [] }
+		let containerPairs = alternatingPairs(rawContainers)
+		let container = (containerPairs.first { ($0.0 as? String) == "global" || ($0.0 as? [String: Any])?["global"] != nil }?.1
+			?? (containerPairs.isEmpty ? rawContainers.first : nil)) as? [String: Any]
+		guard let container,
+		      container["spaces"] != nil || container["items"] != nil || container["topAppsContainerIDs"] != nil
+		else { return [] }
 
 		let items = keyedObjects(container["items"]).objects
 		let (spacesByID, fallbackOrder) = keyedObjects(container["spaces"])
 
+		let orderedIDs = [
+			container["orderedSpaceIDs"],
+			nested(root, "firebaseSyncState", "syncData", "orderedSpaceIDs", "value"),
+			nested(root, "sidebarSyncState", "container", "value", "orderedSpaceIDs"),
+		].compactMap { $0 as? [String] }.first { !$0.isEmpty } ?? []
+
 		var seenSpaces: Set<String> = []
-		let spaceOrder = ((container["orderedSpaceIDs"] as? [String] ?? []) + fallbackOrder)
+		let spaceOrder = (orderedIDs + fallbackOrder)
 			.filter { spacesByID[$0] != nil && seenSpaces.insert($0).inserted }
+
+		let rawSpaces: [(raw: [String: Any], key: ProfileKey)] = spaceOrder.compactMap { spaceID in
+			guard let raw = spacesByID[spaceID] else { return nil }
+			let key: ProfileKey
+			if let rawProfile = raw["profile"], !(rawProfile is NSNull) {
+				guard let parsed = profileKey(from: rawProfile) else { return nil }
+				key = parsed
+			} else {
+				key = .default
+			}
+			return (raw, key)
+		}
+
+		let localMachineID = currentMachineID(
+			in: root,
+			containerPairs: containerPairs,
+			globalItems: items,
+			spaces: rawSpaces,
+			localProfileDirectories: localProfileDirectories
+		)
 
 		var profiles: IdentifiedArrayOf<ArcSidebarProfile> = []
 		func updateProfile(_ id: String, _ update: (inout ArcSidebarProfile) -> Void) {
@@ -60,30 +92,17 @@ enum ArcSidebar: Sendable {
 			profiles[id: id] = profile
 		}
 
-		for (rawKey, rawID) in alternatingPairs(container["topAppsContainerIDs"]) {
-			guard let profileID = profileID(from: rawKey), let containerID = rawID as? String else { continue }
-			let tabs = flattenTabs(walkContainer(containerID, items: items))
-			if !tabs.isEmpty {
-				updateProfile(profileID) { $0.favorites.append(contentsOf: tabs) }
-			}
-		}
-
-		for spaceID in spaceOrder {
-			guard let raw = spacesByID[spaceID] else { continue }
-			let profileID: String
-			if let rawProfile = raw["profile"] {
-				guard let parsed = Self.profileID(from: rawProfile) else { continue }
-				profileID = parsed
-			} else {
-				profileID = defaultProfileID
-			}
+		var activeKeys: Set<ProfileKey> = [.default]
+		for (raw, key) in rawSpaces {
+			let resolved = (key.machineID == nil || key.machineID == localMachineID) ? key : .default
+			activeKeys.insert(resolved)
 
 			let (pinnedID, unpinnedID) = spaceContainers(from: raw)
 			let pinnedItems = pinnedID.map { walkContainer($0, items: items) } ?? []
 			let todayTabs = unpinnedID.map { flattenTabs(walkContainer($0, items: items)) } ?? []
 			let customInfo = raw["customInfo"] as? [String: Any]
 
-			updateProfile(profileID) {
+			updateProfile(resolved.id) {
 				$0.spaces.append(
 					ArcSpace(
 						name: (raw["title"] as? String)?.nonEmptyTrimmed ?? "Space",
@@ -96,10 +115,86 @@ enum ArcSidebar: Sendable {
 			}
 		}
 
+		for (rawKey, rawID) in alternatingPairs(container["topAppsContainerIDs"]) {
+			guard let key = profileKey(from: rawKey),
+			      activeKeys.contains(key),
+			      let containerID = rawID as? String
+			else { continue }
+			let tabs = flattenTabs(walkContainer(containerID, items: items))
+			if !tabs.isEmpty {
+				updateProfile(key.id) { $0.favorites.append(contentsOf: tabs) }
+			}
+		}
+
 		return Array(profiles)
 	}
 
 	// MARK: - Alternating Arrays & Containers
+
+	private struct ProfileKey: Hashable {
+		let id: String
+		let machineID: String?
+
+		static let `default` = Self(id: ArcSidebar.defaultProfileID, machineID: nil)
+	}
+
+	private static func currentMachineID(
+		in root: [String: Any],
+		containerPairs: [(Any, Any)],
+		globalItems: [String: [String: Any]],
+		spaces: [(raw: [String: Any], key: ProfileKey)],
+		localProfileDirectories: Set<String>?
+	) -> String? {
+		var dirsByMachine: [String: Set<String>] = [:]
+		for (_, key) in spaces {
+			if let machineID = key.machineID {
+				dirsByMachine[machineID, default: []].insert(key.id)
+			}
+		}
+		guard !dirsByMachine.isEmpty else { return nil }
+
+		// Little Arc (`littleBrowser`) windows are strictly local to this Mac and never synced.
+		let littleArcDevice = containerPairs
+			.filter { ($0.0 as? [String: Any])?["littleBrowser"] != nil }
+			.flatMap { keyedObjects(($0.1 as? [String: Any])?["items"]).objects.values }
+			.compactMap { item -> (String, Double)? in
+				guard let device = (item["originatingDevice"] as? String)?.nonEmptyTrimmed else { return nil }
+				return (device, (item["createdAt"] as? NSNumber)?.doubleValue ?? -.infinity)
+			}
+			.max { $0.1 == $1.1 ? $0.0 > $1.0 : $0.1 < $1.1 }?.0
+		if let littleArcDevice { return littleArcDevice }
+
+		let localDirs = localProfileDirectories?.isEmpty == false ? localProfileDirectories : nil
+		var candidates = Set(dirsByMachine.keys)
+		if let localDirs {
+			candidates = candidates.filter { dirsByMachine[$0]?.contains(where: localDirs.contains) == true }
+		}
+		guard candidates.count > 1 else { return candidates.first }
+
+		var latest: [String: Double] = [:]
+		func record(_ device: Any?, at time: Any?) {
+			guard let id = (device as? String)?.nonEmptyTrimmed, candidates.contains(id),
+			      let ts = (time as? NSNumber)?.doubleValue
+			else { return }
+			latest[id] = max(latest[id] ?? -.infinity, ts)
+		}
+		if let sync = nested(root, "firebaseSyncState", "syncData") as? [String: Any] {
+			let entries = [sync["orderedSpaceIDs"] as? [String: Any]].compactMap(\.self)
+				+ ["spaceModels", "items"].flatMap { keyedObjects(sync[$0]).objects.values }
+			for entry in entries {
+				record(entry["lastChangedDevice"], at: entry["lastChangeDate"])
+			}
+		}
+		for item in globalItems.values {
+			record(item["originatingDevice"], at: item["createdAt"])
+		}
+
+		func rank(_ id: String) -> (Int, Double) {
+			let allLocal = localDirs.map { dirsByMachine[id]?.isSubset(of: $0) == true } == true ? 1 : 0
+			return (allLocal, latest[id] ?? -.infinity)
+		}
+		return candidates.sorted().max { rank($0) < rank($1) }
+	}
 
 	private static func alternatingPairs(_ raw: Any?) -> [(Any, Any)] {
 		guard let array = raw as? [Any], array.count >= 2 else { return [] }
@@ -119,18 +214,21 @@ enum ArcSidebar: Sendable {
 		return (objects, order)
 	}
 
-	private static func profileID(from raw: Any) -> String? {
+	private static func profileKey(from raw: Any) -> ProfileKey? {
 		if let str = raw as? String {
-			return str == "default" ? defaultProfileID : str.nonEmptyTrimmed
+			if str == "default" { return .default }
+			return str.nonEmptyTrimmed.map { ProfileKey(id: $0, machineID: nil) }
 		}
 		guard let dict = raw as? [String: Any] else { return nil }
 		if dict["default"] != nil {
-			return defaultProfileID
+			return .default
 		}
 		if let custom = dict["custom"] as? [String: Any] {
 			let payload = (custom["_0"] as? [String: Any]) ?? custom
-			return (payload["directoryBasename"] as? String)?.nonEmptyTrimmed
+			guard let directory = (payload["directoryBasename"] as? String)?.nonEmptyTrimmed
 				?? (payload["directoryName"] as? String)?.nonEmptyTrimmed
+			else { return nil }
+			return ProfileKey(id: directory, machineID: (payload["machineID"] as? String)?.nonEmptyTrimmed)
 		}
 		return nil
 	}
@@ -210,6 +308,12 @@ enum ArcSidebar: Sendable {
 			if let first = (iconType[key] as? String)?.nonEmptyTrimmed?.first {
 				return String(first)
 			}
+		}
+		if let rawEmoji = iconType["emoji"], !(rawEmoji is Bool),
+		   let codePoint = (rawEmoji as? NSNumber)?.uint32Value,
+		   codePoint > 0x20,
+		   let scalar = UnicodeScalar(codePoint) {
+			return String(scalar)
 		}
 		if let raw = (iconType["icon"] as? String)?.nonEmptyTrimmed {
 			let normalized = raw.lowercased().replacing(".fill", with: "").replacing(".circle", with: "").replacing(".", with: "")

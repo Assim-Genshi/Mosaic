@@ -56,18 +56,21 @@ enum ArcImporter: Sendable {
 		guard fm.fileExists(atPath: rootURL.path(percentEncoded: false)) else { return [] }
 
 		let localStateNames = readLocalStateNames(in: userData)
-		let sidebarURL = rootURL.appending(path: "StorableSidebar.json", directoryHint: .notDirectory)
-		let sidebarProfiles = (try? Data(contentsOf: sidebarURL)).flatMap { try? ArcSidebar.parse($0) } ?? []
-		let sidebarByID = Dictionary(uniqueKeysWithValues: sidebarProfiles.map { ($0.id, $0) })
-
-		var orderedIDs = sidebarProfiles.map(\.id)
-		var seen = Set(orderedIDs)
 		var diskDirs = Set(localStateNames.keys.filter { !ignoredProfileDirs.contains($0.lowercased()) })
 		if let entries = try? fm.contentsOfDirectory(atPath: userData.path(percentEncoded: false)) {
 			for name in entries where name == ArcSidebar.defaultProfileID || name.hasPrefix("Profile ") {
 				diskDirs.insert(name)
 			}
 		}
+
+		let sidebarURL = rootURL.appending(path: "StorableSidebar.json", directoryHint: .notDirectory)
+		let sidebarProfiles = (try? Data(contentsOf: sidebarURL)).flatMap {
+			try? ArcSidebar.parse($0, localProfileDirectories: diskDirs.isEmpty ? nil : diskDirs)
+		} ?? []
+		let sidebarByID = Dictionary(uniqueKeysWithValues: sidebarProfiles.map { ($0.id, $0) })
+
+		var orderedIDs = sidebarProfiles.map(\.id)
+		var seen = Set(orderedIDs)
 		for dir in diskDirs.sorted(using: .localizedStandard) where seen.insert(dir).inserted {
 			orderedIDs.append(dir)
 		}
@@ -306,19 +309,16 @@ enum ArcImporter: Sendable {
 				result.firstSpaceID = result.firstSpaceID ?? spaceID
 
 				func appendItems(_ items: [ArcSidebarItem], parentFolderID: Folder.ID?) {
-					var (folderOrder, tabOrder) = (0, 0)
-					for item in items {
+					for (order, item) in items.enumerated() {
 						switch item {
 							case let .folder(name, children):
 								let folderID = uuid()
 								result.folders.append(
-									Folder(id: folderID, spaceID: spaceID, parentFolderID: parentFolderID, name: name, isExpanded: true, sortOrder: folderOrder)
+									Folder(id: folderID, spaceID: spaceID, parentFolderID: parentFolderID, name: name, isExpanded: true, sortOrder: order)
 								)
-								folderOrder += 1
 								appendItems(children, parentFolderID: folderID)
 							case let .tab(tab):
-								appendTab(tab, kind: .pinned, spaceID: spaceID, folderID: parentFolderID, order: tabOrder)
-								tabOrder += 1
+								appendTab(tab, kind: .pinned, spaceID: spaceID, folderID: parentFolderID, order: order)
 						}
 					}
 				}

@@ -67,6 +67,207 @@ struct ArcImportCoreTests {
 		#expect(throws: ArcImportError.invalidSidebarData) { _ = try ArcSidebar.parse(Data("{}".utf8)) }
 	}
 
+	@Test func `ArcSidebar selects global pair past littleBrowser, filters to current Mac, and uses firebaseSyncState space order`() throws {
+		let json = """
+		{
+			"version": 1,
+			"sidebar": {
+				"containers": [
+					{"littleBrowser": {"_0": "LITTLE-WINDOW"}},
+					{
+						"items": [
+							"lb-container", {"id": "lb-container", "originatingDevice": "MAC-CURRENT", "createdAt": 900.0, "childrenIds": ["lb-tab"], "data": {"itemContainer": {}}},
+							"lb-tab", {"id": "lb-tab", "originatingDevice": "MAC-CURRENT", "createdAt": 901.0, "data": {"tab": {"savedURL": "https://github.com/little/arc", "savedTitle": "Little Arc GitHub"}}}
+						],
+						"spaces": [
+							"lb-space", {"id": "lb-space", "profile": {"default": true}, "newContainerIDs": [{"unpinned": {"_0": {"shared": {}}}}, "lb-container"], "customInfo": {}}
+						],
+						"topAppsContainerIDs": []
+					},
+					{"global": {}},
+					{
+						"items": [
+							"top-default", {"id": "top-default", "childrenIds": ["fav-default"], "data": {"itemContainer": {}}},
+							"fav-default", {"id": "fav-default", "data": {"tab": {"savedURL": "https://mail.example.com/", "savedTitle": "Mail"}}},
+							"top-work-old", {"id": "top-work-old", "childrenIds": ["fav-work-old"], "data": {"itemContainer": {}}},
+							"fav-work-old", {"id": "fav-work-old", "data": {"tab": {"savedURL": "https://old-mac.example.com/", "savedTitle": "Old Work"}}},
+							"top-work-cur", {"id": "top-work-cur", "childrenIds": ["fav-work-cur"], "data": {"itemContainer": {}}},
+							"fav-work-cur", {"id": "fav-work-cur", "data": {"tab": {"savedURL": "https://current-mac.example.com/", "savedTitle": "Current Work"}}},
+							"top-ghost-old", {"id": "top-ghost-old", "childrenIds": ["fav-ghost-old"], "data": {"itemContainer": {}}},
+							"fav-ghost-old", {"id": "fav-ghost-old", "data": {"tab": {"savedURL": "https://ghost-old.example.com/", "savedTitle": "Old Ghost"}}},
+							"top-orphan-cur", {"id": "top-orphan-cur", "childrenIds": ["fav-orphan-cur"], "data": {"itemContainer": {}}},
+							"fav-orphan-cur", {"id": "fav-orphan-cur", "data": {"tab": {"savedURL": "https://orphan-cur.example.com/", "savedTitle": "Orphan"}}},
+							"pin-home", {"id": "pin-home", "childrenIds": ["t-home"], "data": {"itemContainer": {}}},
+							"t-home", {"id": "t-home", "data": {"tab": {"savedURL": "https://home.example.com/", "savedTitle": "Home Tab"}}},
+							"pin-work", {"id": "pin-work", "childrenIds": ["t-work"], "data": {"itemContainer": {}}},
+							"t-work", {"id": "t-work", "data": {"tab": {"savedURL": "https://work.example.com/", "savedTitle": "Work Tab"}}},
+							"pin-synced", {"id": "pin-synced", "childrenIds": ["t-synced"], "data": {"itemContainer": {}}},
+							"t-synced", {"id": "t-synced", "data": {"tab": {"savedURL": "https://synced.example.com/", "savedTitle": "Synced Tab"}}}
+						],
+						"spaces": [
+							"space-synced", {
+								"id": "space-synced", "title": "Synced",
+								"profile": {"custom": {"_0": {"directoryBasename": "Profile 2", "machineID": "MAC-OLD"}}},
+								"newContainerIDs": [{"pinned": {}}, "pin-synced"]
+							},
+							"space-work", {
+								"id": "space-work", "title": "Work",
+								"profile": {"custom": {"_0": {"directoryBasename": "Profile 1", "machineID": "MAC-CURRENT"}}},
+								"newContainerIDs": [{"pinned": {}}, "pin-work"]
+							},
+							"space-home", {
+								"id": "space-home", "title": "Home",
+								"profile": {"default": true},
+								"customInfo": {"iconType": {"emoji": 127890}},
+								"newContainerIDs": [{"pinned": {}}, "pin-home"]
+							}
+						],
+						"topAppsContainerIDs": [
+							{"custom": {"_0": {"directoryBasename": "Profile 1", "machineID": "MAC-OLD"}}}, "top-work-old",
+							{"custom": {"_0": {"directoryBasename": "Profile 2", "machineID": "MAC-OLD"}}}, "top-ghost-old",
+							{"custom": {"_0": {"directoryBasename": "Profile 1", "machineID": "MAC-CURRENT"}}}, "top-work-cur",
+							{"custom": {"_0": {"directoryBasename": "Profile 3", "machineID": "MAC-CURRENT"}}}, "top-orphan-cur",
+							{"default": true}, "top-default"
+						]
+					}
+				]
+			},
+			"firebaseSyncState": {
+				"syncData": {
+					"orderedSpaceIDs": {
+						"value": ["space-home", "space-work", "space-synced"],
+						"lastChangeDate": 500.0,
+						"lastChangedDevice": "MAC-CURRENT"
+					}
+				}
+			}
+		}
+		"""
+
+		let profiles = try ArcSidebar.parse(Data(json.utf8))
+		expectNoDifference(profiles.map(\.id), ["Default", "Profile 1"])
+
+		let personal = profiles[0]
+		expectNoDifference(personal.spaces.map(\.name), ["Home", "Synced"])
+		expectNoDifference(personal.spaces[0].iconName, "🎒")
+		expectNoDifference(personal.spaces[0].pinnedItems, [.tab(ArcTab(url: "https://home.example.com/", title: "Home Tab", customTitle: nil))])
+		expectNoDifference(personal.spaces[1].pinnedItems, [.tab(ArcTab(url: "https://synced.example.com/", title: "Synced Tab", customTitle: nil))])
+		expectNoDifference(personal.favorites, [ArcTab(url: "https://mail.example.com/", title: "Mail", customTitle: nil)])
+
+		let work = profiles[1]
+		expectNoDifference(work.spaces.map(\.name), ["Work"])
+		expectNoDifference(work.spaces[0].pinnedItems, [.tab(ArcTab(url: "https://work.example.com/", title: "Work Tab", customTitle: nil))])
+		expectNoDifference(work.favorites, [ArcTab(url: "https://current-mac.example.com/", title: "Current Work", customTitle: nil)])
+
+		// Keyed littleBrowser-only sidebar (without a global pair) must not be mistaken for the main sidebar.
+		let littleArcOnly = """
+		{"sidebar":{"containers":[{"littleBrowser":{"_0":"W1"}},{"spaces":["s1",{"id":"s1","profile":{"default":true},"newContainerIDs":[{"unpinned":{"_0":{"shared":{}}}},"c1"]}],"items":["c1",{"id":"c1","childrenIds":["t1"],"data":{"itemContainer":{}}},"t1",{"id":"t1","data":{"tab":{"savedURL":"https://github.com/","savedTitle":"GH"}}}]}]}}
+		"""
+		expectNoDifference(try ArcSidebar.parse(Data(littleArcOnly.utf8)), [])
+	}
+
+	@Test func `ArcSidebar infers current Mac without littleBrowser via space machineID, local disk profiles, and sync activity`() throws {
+		// Case 1: Single space machineID beats stale topApps from an older Mac even if the old Mac has newer sync timestamps.
+		let singleSpaceMachine = """
+		{
+			"sidebar": {
+				"containers": [
+					{"global": {}},
+					{
+						"items": [
+							"top-old", {"id": "top-old", "childrenIds": ["f-old"], "data": {"itemContainer": {}}},
+							"f-old", {"id": "f-old", "originatingDevice": "MAC-OLD", "createdAt": 999.0, "data": {"tab": {"savedURL": "https://old.example.com/", "savedTitle": "Old"}}},
+							"top-cur", {"id": "top-cur", "childrenIds": ["f-cur"], "data": {"itemContainer": {}}},
+							"f-cur", {"id": "f-cur", "originatingDevice": "MAC-CUR", "createdAt": 100.0, "data": {"tab": {"savedURL": "https://cur.example.com/", "savedTitle": "Cur"}}}
+						],
+						"spaces": [
+							"s-work", {"id": "s-work", "title": "Work", "profile": {"custom": {"_0": {"directoryBasename": "Profile 1", "machineID": "MAC-CUR"}}}}
+						],
+						"topAppsContainerIDs": [
+							{"custom": {"_0": {"directoryBasename": "Profile 1", "machineID": "MAC-OLD"}}}, "top-old",
+							{"custom": {"_0": {"directoryBasename": "Profile 1", "machineID": "MAC-CUR"}}}, "top-cur"
+						]
+					}
+				]
+			}
+		}
+		"""
+		let parsedSingle = try ArcSidebar.parse(Data(singleSpaceMachine.utf8))
+		expectNoDifference(parsedSingle.map(\.id), ["Profile 1"])
+		expectNoDifference(parsedSingle[0].favorites, [ArcTab(url: "https://cur.example.com/", title: "Cur", customTitle: nil)])
+
+		// Case 2: Multiple space machineIDs — localProfileDirectories narrows to this Mac; without it, firebaseSyncState recency breaks ties.
+		let twoSpaceMachines = """
+		{
+			"sidebar": {
+				"containers": [
+					{"global": {}},
+					{
+						"items": [
+							"top-a", {"id": "top-a", "childrenIds": ["f-a"], "data": {"itemContainer": {}}},
+							"f-a", {"id": "f-a", "data": {"tab": {"savedURL": "https://a.example.com/", "savedTitle": "Fav A"}}},
+							"top-b", {"id": "top-b", "childrenIds": ["f-b"], "data": {"itemContainer": {}}},
+							"f-b", {"id": "f-b", "data": {"tab": {"savedURL": "https://b.example.com/", "savedTitle": "Fav B"}}}
+						],
+						"spaces": [
+							"s-b", {"id": "s-b", "title": "Space B", "profile": {"custom": {"_0": {"directoryBasename": "Profile 2", "machineID": "MAC-B"}}}},
+							"s-a", {"id": "s-a", "title": "Space A", "profile": {"custom": {"_0": {"directoryBasename": "Profile 1", "machineID": "MAC-A"}}}}
+						],
+						"topAppsContainerIDs": [
+							{"custom": {"_0": {"directoryBasename": "Profile 1", "machineID": "MAC-A"}}}, "top-a",
+							{"custom": {"_0": {"directoryBasename": "Profile 2", "machineID": "MAC-B"}}}, "top-b"
+						]
+					}
+				]
+			},
+			"firebaseSyncState": {
+				"syncData": {
+					"orderedSpaceIDs": {"value": ["s-a", "s-b"], "lastChangeDate": 500.0, "lastChangedDevice": "MAC-B"},
+					"items": [
+						"f-a", {"lastChangeDate": 200.0, "lastChangedDevice": "MAC-A"},
+						"f-b", {"lastChangeDate": 600.0, "lastChangedDevice": "MAC-B"}
+					]
+				}
+			}
+		}
+		"""
+		let byDisk = try ArcSidebar.parse(Data(twoSpaceMachines.utf8), localProfileDirectories: ["Default", "Profile 1"])
+		expectNoDifference(byDisk.map(\.id), ["Profile 1", "Default"])
+		expectNoDifference(byDisk[0].spaces.map(\.name), ["Space A"])
+		expectNoDifference(byDisk[0].favorites, [ArcTab(url: "https://a.example.com/", title: "Fav A", customTitle: nil)])
+		expectNoDifference(byDisk[1].spaces.map(\.name), ["Space B"])
+		expectNoDifference(byDisk[1].favorites, [])
+
+		let byActivity = try ArcSidebar.parse(Data(twoSpaceMachines.utf8))
+		expectNoDifference(byActivity.map(\.id), ["Default", "Profile 2"])
+		expectNoDifference(byActivity[0].spaces.map(\.name), ["Space A"])
+		expectNoDifference(byActivity[1].spaces.map(\.name), ["Space B"])
+		expectNoDifference(byActivity[1].favorites, [ArcTab(url: "https://b.example.com/", title: "Fav B", customTitle: nil)])
+
+		// Case 3: sidebarSyncState fallback when neither global nor firebaseSyncState has orderedSpaceIDs.
+		let legacySyncOrder = """
+		{
+			"sidebar": {
+				"containers": [
+					{"global": {}},
+					{
+						"items": [],
+						"spaces": [
+							"s-2", {"id": "s-2", "title": "Second", "profile": {"default": true}},
+							"s-1", {"id": "s-1", "title": "First", "profile": {"default": true}}
+						]
+					}
+				]
+			},
+			"sidebarSyncState": {
+				"container": {"value": {"orderedSpaceIDs": ["s-1", "s-deleted", "s-2"]}}
+			}
+		}
+		"""
+		let legacyParsed = try ArcSidebar.parse(Data(legacySyncOrder.utf8))
+		expectNoDifference(legacyParsed[0].spaces.map(\.name), ["First", "Second"])
+	}
+
 	@Test func `ChromiumCrypto and makeHTTPCookie preserve v10/v24 decryption and HttpOnly, SameSite, and host-only flags`() throws {
 		let key = try #require(ChromiumCrypto.deriveKey(password: "arc-test-secret"))
 		let otherKey = try #require(ChromiumCrypto.deriveKey(password: "wrong-secret"))
@@ -189,6 +390,18 @@ extension CoreSuite.Store {
 				let homeSpace = store.spaces[0]
 				let docsFolder = try #require(store.rootFolders(in: homeSpace.id).first)
 				let subFolder = try #require(store.childFolders(of: docsFolder.id).first)
+				expectNoDifference(store.pinnedItems(in: homeSpace.id, folderID: nil).map { item -> String in
+					switch item {
+						case let .folder(folder): "folder:\(folder.name)"
+						case let .tab(tab): "tab:\(tab.displayTitle)"
+					}
+				}, ["tab:Swift Repo", "folder:Docs", "tab:Linear", "tab:Figma"])
+				expectNoDifference(store.pinnedItems(in: homeSpace.id, folderID: docsFolder.id).map { item -> String in
+					switch item {
+						case let .folder(folder): "folder:\(folder.name)"
+						case let .tab(tab): "tab:\(tab.displayTitle)"
+					}
+				}, ["tab:Apple Developer", "folder:Sub"])
 				expectNoDifference(store.pinnedTabs(in: homeSpace.id, folderID: subFolder.id).map(\.url), ["https://swift.org/"])
 				expectNoDifference(store.favorites(for: seededProfileID).map(\.customTitle), [nil, "Cal"])
 				expectNoDifference(store.todayTabs(in: homeSpace.id).map(\.url), ["https://news.ycombinator.com/"])
