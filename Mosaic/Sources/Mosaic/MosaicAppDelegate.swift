@@ -20,11 +20,16 @@ final class AppSession {
 	private var settingsWindowController: MosaicSettingsWindowController?
 	private var importWindowController: BrowserImportWindowController?
 	private var importTask: Task<Void, Never>?
+	private var updateCheckTask: Task<Void, Never>?
 	private var isStarted = false
 	@SharedReader(.mcpEnabled) private var mcpEnabled
 
 	var isImporting: Bool {
 		importTask != nil
+	}
+
+	var isCheckingForUpdates: Bool {
+		updateCheckTask != nil
 	}
 
 	init() {
@@ -178,10 +183,39 @@ final class AppSession {
 		}
 	}
 
+	func checkForUpdatesManually() {
+		guard updateCheckTask == nil else { return }
+		updateCheckTask = Task { @MainActor [weak self] in
+			guard let self else { return }
+			defer { self.updateCheckTask = nil }
+			let result = await self.updater.checkForUpdates()
+			guard !Task.isCancelled else { return }
+			switch result {
+				case .updateAvailable:
+					self.mainWindowController.present()
+					if self.mainWindowController.sidebarLayout.isSidebarCollapsed {
+						self.mainWindowController.handleMainAction(.toggleSidebar)
+					}
+				case .upToDate:
+					NSAlert.make(
+						title: "Your browser is up to date",
+						message: "Mosaic \(self.updater.currentVersionString) is the latest version."
+					).runModal()
+				case .failed:
+					NSAlert.make(
+						title: "Couldn't check for updates",
+						message: "Check your internet connection and try again."
+					).runModal()
+			}
+		}
+	}
+
 	func stop() {
 		isStarted = false
 		importTask?.cancel()
 		importTask = nil
+		updateCheckTask?.cancel()
+		updateCheckTask = nil
 		updater.stop()
 		mcpController.stop()
 		adblockManager.stop()
@@ -402,6 +436,7 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 			case .showExtensionsSettings: session.ensureSettingsWindowController().show(tab: .extensions)
 			case .showSettings: session.ensureSettingsWindowController().show()
 			case .importBrowserData: session.showImportWindow()
+			case .checkForUpdates: session.checkForUpdatesManually()
 			case .smartUndo:
 				if let target = NSApp.validatedTarget(forAction: Selector(("undo:"))) {
 					NSApp.sendAction(Selector(("undo:")), to: target, from: sender)
@@ -502,6 +537,7 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 					case .clearHistory, .openChromeWebStore: return activePersistentProfileID != nil
 					case .newProfile, .showHistory: return session != nil
 					case .importBrowserData: return session != nil && session?.isImporting != true
+					case .checkForUpdates: return session != nil && session?.isCheckingForUpdates != true
 					default: return true
 				}
 			default: return true

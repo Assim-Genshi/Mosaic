@@ -4,6 +4,7 @@ import Sharing
 import Testing
 import Version
 import Foundation
+import Dependencies
 import Synchronization
 
 extension CoreSuite {
@@ -170,13 +171,127 @@ extension CoreSuite {
 
 				let updater = AppUpdater(currentVersionString: "1.0", stagingDirectory: tempDir, session: URLSession(configuration: config))
 
-				await updater.checkForUpdates()
+				#expect(await updater.checkForUpdates() == .upToDate)
 				#expect(updater.hint == nil)
 				#expect(pollState.withLock { !$0.downloadRequested && $0.seenETags == [nil] })
 
 				pollState.withLock { $0.includeZipAsset = true }
-				await updater.checkForUpdates()
+				#expect(await updater.checkForUpdates() == .failed)
 				#expect(pollState.withLock { $0.seenETags == [nil, nil] && $0.downloadRequested })
+			}
+		}
+
+		@Test @MainActor func `checkForUpdates reports upToDate, updateAvailable across 304, and failed`() async throws {
+			final class StubURLProtocol: URLProtocol, @unchecked Sendable {
+				nonisolated(unsafe) static var handler: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?
+				override class func canInit(with _: URLRequest) -> Bool { true }
+				override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+				override func startLoading() {
+					guard let handler = Self.handler else { return }
+					do {
+						let (response, data) = try handler(request)
+						client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+						client?.urlProtocol(self, didLoad: data)
+						client?.urlProtocolDidFinishLoading(self)
+					} catch {
+						client?.urlProtocol(self, didFailWithError: error)
+					}
+				}
+				override func stopLoading() {}
+			}
+
+			try await withTempDirectory("mosaic-check-results") { tempDir in
+				let config = URLSessionConfiguration.ephemeral
+				config.protocolClasses = [StubURLProtocol.self]
+				defer { StubURLProtocol.handler = nil }
+
+				let mode = Mutex(0)
+				StubURLProtocol.handler = { request in
+					let url = request.url!
+					switch mode.withLock({ $0 }) {
+						case 0:
+							let body = #"{"tag_name":"v1.0.0","html_url":"https://github.com/m1guelpf/Mosaic/releases/tag/v1.0.0","draft":false,"prerelease":false,"assets":[{"name":"Mosaic.zip","browser_download_url":"https://example.com/Mosaic.zip"}]}"#
+							return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["ETag": "\"e1\""])!, Data(body.utf8))
+						case 1:
+							return (HTTPURLResponse(url: url, statusCode: 304, httpVersion: nil, headerFields: nil)!, Data())
+						default:
+							return (HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data())
+					}
+				}
+
+				let updater = AppUpdater(currentVersionString: "1.0.0", stagingDirectory: tempDir, session: URLSession(configuration: config))
+				#expect(await updater.checkForUpdates() == .upToDate)
+				#expect(updater.hint == nil)
+
+				mode.withLock { $0 = 1 }
+				#expect(await updater.checkForUpdates() == .upToDate)
+				#expect(updater.hint == nil)
+
+				mode.withLock { $0 = 2 }
+				#expect(await updater.checkForUpdates() == .failed)
+
+				// Pre-staged newer version stays updateAvailable on 304.
+				let fakeApp = tempDir.appending(path: "Mosaic.app", directoryHint: .isDirectory)
+				try FileManager.default.createDirectory(at: fakeApp, withIntermediateDirectories: true)
+				let staged = StagedUpdate(version: "1.2.0", releaseURL: Self.releaseURL, appPath: fakeApp.path)
+				try JSONEncoder().encode(staged).write(to: tempDir.appending(path: "staged.json"))
+
+				@Shared(.lastLaunchedVersion) var lastLaunchedVersion
+				let savedLast = lastLaunchedVersion
+				defer { $lastLaunchedVersion.withLock { $0 = savedLast } }
+				$lastLaunchedVersion.withLock { $0 = "1.0.0" }
+
+				let stagedUpdater = AppUpdater(currentVersionString: "1.0.0", stagingDirectory: tempDir, session: URLSession(configuration: config))
+				_ = stagedUpdater.evaluateLaunchCeremony()
+				mode.withLock { $0 = 1 }
+				#expect(await stagedUpdater.checkForUpdates() == .updateAvailable)
+				#expect(stagedUpdater.hint == .available)
+			}
+		}
+
+		@Test @MainActor func `Check for Updates menu item sits directly below Import from Another Browser`() throws {
+			let menuController = MainMenuController { _ in MainMenuContext() }
+			let appMenu = try #require(menuController.mainMenu.items.first?.submenu)
+			let importIndex = try #require(appMenu.items.firstIndex { $0.title == "Import from Another Browser…" })
+			let checkItem = appMenu.items[importIndex + 1]
+			#expect(checkItem.title == "Check for Updates")
+			#expect(AppAction(sender: checkItem) == .checkForUpdates)
+			#expect(CommandRegistry.all.contains { $0.id == "checkForUpdates" && $0.actionTag == AppAction.checkForUpdates.rawValue })
+		}
+
+		@Test @MainActor func `automaticallyUpdate defaults to true and gates installing staged updates on normal quit`() throws {
+			try withTempDirectory("mosaic-auto-update") { tempDir in
+				@Shared(.automaticallyUpdate) var automaticallyUpdate
+				@Shared(.lastLaunchedVersion) var lastLaunchedVersion
+				let (savedAuto, savedLast) = (automaticallyUpdate, lastLaunchedVersion)
+				defer {
+					$automaticallyUpdate.withLock { $0 = savedAuto }
+					$lastLaunchedVersion.withLock { $0 = savedLast }
+				}
+
+				let suite = "mosaic-auto-update-\(UUID().uuidString)"
+				let defaults = try #require(UserDefaults(suiteName: suite))
+				defer { defaults.removePersistentDomain(forName: suite) }
+				withDependencies { $0.defaultAppStorage = defaults } operation: {
+					@Shared(.automaticallyUpdate) var freshDefault
+					#expect(freshDefault)
+				}
+
+				let stagedApp = tempDir.appending(path: "Staged.app", directoryHint: .isDirectory)
+				let targetApp = tempDir.appending(path: "Mosaic.app", directoryHint: .isDirectory)
+				try FileManager.default.createDirectory(at: stagedApp, withIntermediateDirectories: true)
+				let staged = StagedUpdate(version: "1.2.0", releaseURL: Self.releaseURL, appPath: stagedApp.path)
+				try JSONEncoder().encode(staged).write(to: tempDir.appending(path: "staged.json"))
+
+				$lastLaunchedVersion.withLock { $0 = "1.0" }
+				let updater = AppUpdater(currentVersionString: "1.0", bundleURL: targetApp, stagingDirectory: tempDir)
+				_ = updater.evaluateLaunchCeremony()
+
+				$automaticallyUpdate.withLock { $0 = true }
+				#expect(updater.shouldInstallStagedUpdateOnQuit)
+
+				$automaticallyUpdate.withLock { $0 = false }
+				#expect(!updater.shouldInstallStagedUpdateOnQuit)
 			}
 		}
 	}

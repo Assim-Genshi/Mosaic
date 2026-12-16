@@ -9,6 +9,10 @@ extension SharedKey where Self == AppStorageKey<Bool>.Default {
 		Self[.appStorage("warnBeforeQuitting"), default: true]
 	}
 
+	static var automaticallyUpdate: Self {
+		Self[.appStorage("automaticallyUpdate"), default: true]
+	}
+
 	static var autoPictureInPicture: Self {
 		Self[.appStorage("autoPictureInPicture"), default: true]
 	}

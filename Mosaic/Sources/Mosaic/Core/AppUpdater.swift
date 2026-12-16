@@ -10,6 +10,12 @@ enum UpdateHint: Equatable, Sendable {
 	case updated(releaseURL: URL)
 }
 
+enum UpdateCheckResult: Equatable, Sendable {
+	case updateAvailable
+	case upToDate
+	case failed
+}
+
 enum LaunchCeremony: Equatable, Sendable {
 	case none
 	case firstRun
@@ -68,16 +74,17 @@ final class AppUpdater {
 	private(set) var isRestartingForUpdate = false
 
 	@ObservationIgnored private let currentVersion: Version
-	@ObservationIgnored private let currentVersionString: String
+	@ObservationIgnored let currentVersionString: String
 	@ObservationIgnored private let bundleURL: URL
 	@ObservationIgnored private let stagingDirectory: URL
 	@ObservationIgnored private let session: URLSession
 	@ObservationIgnored private var stagedUpdate: StagedUpdate?
 	@ObservationIgnored private var pollTask: Task<Void, Never>?
-	@ObservationIgnored private var isChecking = false
+	@ObservationIgnored private var activeCheckTask: Task<UpdateCheckResult, Never>?
 	@ObservationIgnored private var lastETag: String?
 	@ObservationIgnored private var didSpawnInstallHelper = false
 
+	@ObservationIgnored @Shared(.automaticallyUpdate) private var automaticallyUpdate
 	@ObservationIgnored @Shared(.lastLaunchedVersion) private var lastLaunchedVersion
 	@ObservationIgnored @Shared(.pendingUpdatedReleaseURL) private var pendingUpdatedReleaseURL
 
@@ -175,6 +182,8 @@ final class AppUpdater {
 	func stop() {
 		pollTask?.cancel()
 		pollTask = nil
+		activeCheckTask?.cancel()
+		activeCheckTask = nil
 	}
 
 	@discardableResult
@@ -192,10 +201,14 @@ final class AppUpdater {
 		isRestartingForUpdate = false
 	}
 
+	var shouldInstallStagedUpdateOnQuit: Bool {
+		guard !didSpawnInstallHelper, isRestartingForUpdate || automaticallyUpdate, let staged = stagedUpdate else { return false }
+		return Self.canInstallInPlace(targetApp: bundleURL, stagedApp: URL(fileURLWithPath: staged.appPath))
+	}
+
 	func installStagedUpdateOnQuitIfNeeded() {
-		guard !didSpawnInstallHelper, let staged = stagedUpdate else { return }
+		guard shouldInstallStagedUpdateOnQuit, let staged = stagedUpdate else { return }
 		let stagedApp = URL(fileURLWithPath: staged.appPath)
-		guard Self.canInstallInPlace(targetApp: bundleURL, stagedApp: stagedApp) else { return }
 
 		didSpawnInstallHelper = true
 		$pendingUpdatedReleaseURL.withLock { $0 = staged.releaseURL.absoluteString }
@@ -210,10 +223,28 @@ final class AppUpdater {
 
 	// MARK: - Background Check, Download & Staging
 
-	func checkForUpdates() async {
-		guard !isChecking else { return }
-		isChecking = true
-		defer { isChecking = false }
+	@discardableResult
+	func checkForUpdates() async -> UpdateCheckResult {
+		if let existing = activeCheckTask {
+			return await existing.value
+		}
+		let task = Task { @MainActor [weak self] () -> UpdateCheckResult in
+			guard let self else { return .failed }
+			return await self.performCheckForUpdates()
+		}
+		activeCheckTask = task
+		let result = await task.value
+		if activeCheckTask == task {
+			activeCheckTask = nil
+		}
+		return result
+	}
+
+	private func performCheckForUpdates() async -> UpdateCheckResult {
+		if let existing = stagedUpdate, !FileManager.default.fileExists(atPath: existing.appPath) {
+			stagedUpdate = nil
+			lastETag = nil
+		}
 
 		do {
 			var request = URLRequest(url: Self.latestReleaseEndpoint)
@@ -224,11 +255,15 @@ final class AppUpdater {
 			}
 
 			let (data, response) = try await session.data(for: request)
-			guard let http = response as? HTTPURLResponse else { return }
+			guard let http = response as? HTTPURLResponse else { return .failed }
 			if http.statusCode == 304 {
-				return
+				if let existing = stagedUpdate, FileManager.default.fileExists(atPath: existing.appPath) {
+					hint = .available
+					return .updateAvailable
+				}
+				return .upToDate
 			}
-			guard (200..<300).contains(http.statusCode) else { return }
+			guard (200..<300).contains(http.statusCode) else { return .failed }
 
 			let release = try JSONDecoder().decode(GitHubRelease.self, from: data)
 			let candidate = Self.selectInstallableRelease(from: release, currentVersion: currentVersion)
@@ -238,20 +273,21 @@ final class AppUpdater {
 				&& (Version(tolerant: release.tagName).map { $0 > currentVersion } ?? false)
 			lastETag = awaitingAsset ? nil : http.value(forHTTPHeaderField: "ETag")
 
-			guard let candidate else { return }
+			guard let candidate else { return .upToDate }
 			if let existing = stagedUpdate,
 			   Version(tolerant: existing.version) == candidate.version,
 			   FileManager.default.fileExists(atPath: existing.appPath)
 			{
 				hint = .available
-				return
+				return .updateAvailable
 			}
 
 			let staged = try await downloadAndStage(candidate)
 			stagedUpdate = staged
 			hint = .available
+			return .updateAvailable
 		} catch {
-			// Silent background retry on next poll cycle.
+			return .failed
 		}
 	}
 

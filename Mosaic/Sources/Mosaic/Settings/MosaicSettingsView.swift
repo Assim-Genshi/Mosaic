@@ -178,6 +178,7 @@ struct SettingsInfoBadge: View {
 
 private struct GeneralSettingsTab: View {
 	let adblockManager: AdblockManager
+	@Shared(.automaticallyUpdate) private var automaticallyUpdate
 	@Shared(.warnBeforeQuitting) private var warnBeforeQuitting
 	@State private var isDefaultBrowser = false
 	@State private var isUpdatingDefault = false
@@ -208,7 +209,7 @@ private struct GeneralSettingsTab: View {
 			}
 
 			Section {
-				Toggle("Automatically update Mosaic", isOn: .constant(false)).disabled(true)
+				Toggle("Automatically update Mosaic", isOn: Binding($automaticallyUpdate))
 				Toggle("Warn before quitting", isOn: Binding($warnBeforeQuitting))
 			}
 
