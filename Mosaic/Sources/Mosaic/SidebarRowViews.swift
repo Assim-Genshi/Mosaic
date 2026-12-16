@@ -62,6 +62,7 @@ class HoverTableCellView: NSTableCellView {
 
 	func hoverDidChange() {}
 	var collapseIconView: NSImageView? { nil }
+
 	override func prepareForReuse() {
 		super.prepareForReuse(); isHovered = false; hoverDidChange()
 	}
@@ -100,7 +101,7 @@ final class SidebarTabCellView: HoverTableCellView {
 	private var isDriftedPinned = false
 	private var sleepsPinnedOnClose = false
 	private var portLabelText: String?
-	private var palette: SpacePalette = .defaultGraphite
+	private var palette: SpacePalette = .default
 	private var lastFadeKey: (title: String, selected: Bool, width: CGFloat)?
 
 	var displayedPortLabel: String? {
@@ -142,7 +143,7 @@ final class SidebarTabCellView: HoverTableCellView {
 		portContainer.addSubview(portLabel)
 		portLabel.snp.makeConstraints { $0.leading.equalToSuperview().offset(4); $0.trailing.equalToSuperview().inset(5); $0.top.bottom.equalToSuperview() }
 		portContainer.isHidden = true
-		closeButton.configureIcon(symbol: "xmark", pointSize: 10, weight: .semibold, size: 22) { [weak self] in
+		closeButton.configureIcon(symbol: "xmark", pointSize: 12, weight: .bold, size: 24) { [weak self] in
 			guard let self else { return }
 			self.onClose?(!self.sleepsPinnedOnClose)
 		}
@@ -229,7 +230,7 @@ final class SidebarTabCellView: HoverTableCellView {
 		)
 		closeButton.contentTintColor = palette.secondaryText
 		audioButton.hoverFill = palette.hoverFill
-		closeButton.hoverFill = palette.hoverFill
+		closeButton.hoverFill = palette.overlay(dark: 0.05, light: 0.05)
 		updateHighlight()
 		updateTitleFadeIfNeeded()
 	}
@@ -309,38 +310,137 @@ final class SidebarFolderCellView: HoverTableCellView {
 }
 
 @MainActor
-final class SidebarDividerCellView: HoverTableCellView {
+final class SidebarDividerCellView: NSTableCellView {
 	static let identifier = NSUserInterfaceItemIdentifier("SidebarDividerCellView")
 
 	var onClear: (() -> Void)?
 	private let line = NSView()
-	private let clearButton = NSButton(title: "Clear", target: nil, action: nil)
+	private let trailingLine = NSView()
+	let clearButton = ClickableView()
+	private let clearArrow = NSImageView()
+	private let clearLabel = NSTextField(labelWithString: "Clear")
+	private var palette: SpacePalette = .default
+	private(set) var isClearVisible = false
+
+	var showsArrow: Bool {
+		!clearArrow.isHidden
+	}
 
 	override init(frame frameRect: NSRect) {
 		super.init(frame: frameRect)
 		line.wantsLayer = true
-		line.setContentHuggingPriority(.defaultLow, for: .horizontal)
-		line.snp.makeConstraints { $0.height.equalTo(1) }
-		clearButton.isBordered = false
-		clearButton.isHidden = true
-		clearButton.setContentHuggingPriority(.required, for: .horizontal)
-		clearButton.onAction { [weak self] in self?.onClear?() }
-		let row = NSStackView.make(.horizontal, spacing: 8, distribution: .fill, views: [line, clearButton])
-		addSubview(row)
-		row.snp.makeConstraints { $0.leading.trailing.equalToSuperview().inset(2); $0.centerY.equalToSuperview() }
+		trailingLine.wantsLayer = true
+
+		clearArrow.wantsLayer = true
+		clearArrow.image = NSImage(systemSymbolName: "arrow.down", accessibilityDescription: nil)
+		clearArrow.symbolConfiguration = .init(pointSize: 9.5, weight: .semibold)
+		clearArrow.imageAlignment = .alignCenter
+		clearArrow.imageScaling = .scaleProportionallyDown
+		clearArrow.isHidden = true
+
+		clearLabel.configureLabel(size: 11.5, weight: .semibold)
+		let buttonStack = NSStackView.make(.horizontal, spacing: 3.5, alignment: .centerY, views: [clearArrow, clearLabel])
+		buttonStack.setHuggingPriority(.required, for: .horizontal)
+		for view: NSView in [clearArrow, clearLabel, buttonStack, clearButton] {
+			view.requireHorizontalSize()
+		}
+
+		clearButton.wantsLayer = true
+		clearButton.layer?.masksToBounds = false
+		clearButton.layer?.opacity = 0
+		clearButton.isEnabled = false
+		clearButton.configureAsAccessibleButton(label: "Clear Today Tabs")
+		clearButton.onClick = { [weak self] in self?.onClear?() }
+		clearButton.onHoverChanged = { [weak self] _ in self?.updateClearColors() }
+		clearButton.onPressChanged = { [weak self] pressed in self?.handleClearPress(pressed) }
+		clearButton.addSubview(buttonStack)
+		buttonStack.snp.makeConstraints { $0.leading.equalToSuperview().offset(2); $0.trailing.equalToSuperview(); $0.centerY.equalToSuperview() }
+
+		addSubviews(line, trailingLine, clearButton)
+		clearButton.snp.makeConstraints {
+			$0.trailing.equalToSuperview().inset(2)
+			$0.centerY.equalToSuperview()
+			$0.height.equalTo(20)
+		}
+		line.snp.makeConstraints {
+			$0.leading.equalToSuperview().offset(2)
+			$0.trailing.equalTo(clearButton.snp.leading).offset(-8)
+			$0.centerY.equalToSuperview()
+			$0.height.equalTo(1)
+		}
+		trailingLine.snp.makeConstraints {
+			$0.leading.equalTo(line.snp.trailing)
+			$0.trailing.equalToSuperview().inset(2)
+			$0.centerY.equalToSuperview()
+			$0.height.equalTo(1)
+		}
+		updateClearColors()
 	}
 
-	func configure(palette: SpacePalette) {
+	@available(*, unavailable)
+	required init?(coder _: NSCoder) {
+		fatalError("init(coder:) is unavailable")
+	}
+
+	func configure(palette: SpacePalette, hasPinnedAbove: Bool, isSidebarHovered: Bool) {
+		self.palette = palette
 		line.layer?.backgroundColor = palette.hairline.cgColor
-		clearButton.attributedTitle = NSAttributedString(
-			string: "Clear",
-			attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: palette.secondaryText]
-		)
-		hoverDidChange()
+		trailingLine.layer?.backgroundColor = palette.hairline.cgColor
+		clearArrow.isHidden = !hasPinnedAbove
+		if !hasPinnedAbove {
+			clearArrow.layer?.removeAnimation(forKey: "arrowPressBounce")
+		}
+		updateClearColors()
+		if isClearVisible != isSidebarHovered {
+			setClearVisible(isSidebarHovered, animated: false)
+		}
 	}
 
-	override func hoverDidChange() {
-		clearButton.isHidden = !isHovered
+	func setClearVisible(_ visible: Bool, animated: Bool) {
+		let animate = animated && canAnimateMotion
+		guard isClearVisible != visible || !animate else { return }
+		isClearVisible = visible
+		clearButton.isEnabled = visible
+		if visible {
+			clearButton.syncHover()
+		}
+		let timing = CAMediaTimingFunction(name: visible ? .easeOut : .easeIn)
+		clearButton.layer?.setAnimated("opacity", to: visible ? 1 : 0, duration: 0.12, animated: animate, timing: timing, key: "clearFade")
+		trailingLine.layer?.setAnimated("opacity", to: visible ? 0 : 1, duration: 0.12, animated: animate, timing: timing, key: "clearFade")
+	}
+
+	override func prepareForReuse() {
+		super.prepareForReuse()
+		onClear = nil
+		clearArrow.layer?.removeAnimation(forKey: "arrowPressBounce")
+		setClearVisible(false, animated: false)
+	}
+
+	private func updateClearColors() {
+		let color = if clearButton.isPressed {
+			palette.overlay(dark: 0.74, light: 0.70)
+		} else if clearButton.isHovered {
+			palette.primaryText
+		} else {
+			palette.overlay(dark: 0.38, light: 0.38)
+		}
+		clearLabel.textColor = color
+		clearArrow.contentTintColor = color
+	}
+
+	private func handleClearPress(_ pressed: Bool) {
+		updateClearColors()
+		guard pressed, !clearArrow.isHidden, canAnimateMotion, let arrowLayer = clearArrow.layer else { return }
+		let dy = arrowLayer.verticalDirection * 2.75
+		arrowLayer.removeAnimation(forKey: "arrowPressBounce")
+		arrowLayer.animateKeyframes(
+			"transform.translation.y",
+			values: [CGFloat(0), dy, CGFloat(0)],
+			keyTimes: [0, 0.5, 1],
+			duration: 0.20,
+			timingFunctions: [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeIn)],
+			key: "arrowPressBounce"
+		)
 	}
 }
 
@@ -466,7 +566,7 @@ final class SidebarFooterBackdropView: NSView {
 		tintLayer.startPoint = CGPoint(x: 0.5, y: 1)
 		tintLayer.endPoint = CGPoint(x: 0.5, y: 0)
 		layer?.addSublayer(tintLayer)
-		applyPalette(.defaultGraphite)
+		applyPalette(.default)
 	}
 
 	@available(*, unavailable)

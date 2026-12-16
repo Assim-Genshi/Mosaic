@@ -178,16 +178,6 @@ private struct RestartUpdateButton: View {
 	}
 }
 
-private struct PressScaleButtonStyle: ButtonStyle {
-	@Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-	func makeBody(configuration: Configuration) -> some View {
-		configuration.label
-			.scaleEffect(configuration.isPressed ? 0.974 : 1.0)
-			.animation(reduceMotion ? nil : .spring(duration: 0.16, bounce: 0.2), value: configuration.isPressed)
-	}
-}
-
 private struct UpdatedCardContent: View {
 	let palette: SpacePalette
 	let releaseURL: URL

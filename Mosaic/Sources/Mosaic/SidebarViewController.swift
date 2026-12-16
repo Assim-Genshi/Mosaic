@@ -1,9 +1,8 @@
 import AppKit
 import SnapKit
 import SwiftUI
-import CoreImage
+import Observation
 import SwiftNavigation
-import CoreImage.CIFilterBuiltins
 
 enum SidebarSwipeAction: Equatable, Sendable { case passThrough, beginFluidSwipe, switchSpace(delta: Int) }
 
@@ -49,21 +48,34 @@ struct SidebarSpaceSwipeTracker: Sendable {
 }
 
 @MainActor
+@Observable
+private final class SidebarDraftState {
+	var draft: NewSpaceDraft?
+}
+
+@MainActor
 final class SidebarViewController: NSViewController {
 	private static let spacePageGap: CGFloat = 4
-	private static let grayscaleFilter: CIFilter = {
-		let f = CIFilter.colorControls()
-		f.saturation = 0
-		return f
-	}()
+	private static let clearTodayToastSegments: [ToastSegment] = [.text("Cleared Tabs! Use"), .key("⌘Z"), .text("to undo.")]
+
+	enum TransientMode: Equatable {
+		case newSpace, spaceTransition
+	}
 
 	private struct SpaceChromeKey: Equatable {
 		let id: UUID
 		let profileID: UUID
 		let name: String
 		let iconName: String
-		let tintHex: String
-		let accentHex: String
+		let theme: SpaceTheme
+
+		init(space: Space) {
+			id = space.id
+			profileID = space.profileID
+			name = space.name
+			iconName = space.iconName
+			theme = space.theme
+		}
 	}
 
 	@MainActor
@@ -110,12 +122,15 @@ final class SidebarViewController: NSViewController {
 		host?.extensionManager
 	}
 
-	private let toolbarStack = NSStackView.make(.horizontal, spacing: 2, distribution: .fill)
 	private var toolbarAligner = TrafficLightBarAligner(initialTop: 7, initialLeading: 82)
 	private let sidebarToggleButton = HoverIconButton(cornerRadius: 8)
+	private let navStack = NSStackView.make(.horizontal, spacing: 2)
 	private let backButton = HoverIconButton(cornerRadius: 8)
 	private let forwardButton = HoverIconButton(cornerRadius: 8)
 	private let reloadButton = HoverIconButton(cornerRadius: 8)
+	private let moreButton = HoverIconButton(cornerRadius: 7)
+	private(set) var isCompactToolbar = false
+	private var isMenuOpen = false
 
 	private enum ActivePopoverKind { case siteControls, translation, other }
 
@@ -127,12 +142,14 @@ final class SidebarViewController: NSViewController {
 	private let siteControlsButton = HoverIconButton(cornerRadius: 6)
 
 	private let spaceCarouselClipView = NSView()
+	private let newSpaceClipView = NSView()
+	private var newSpaceHost: NSHostingView<NewSpacePageView>?
 	private let bottomBarDivider = NSView()
 	private var isBottomBarDividerShown = false
 	private var cachedPages: [UUID: SpacePageView] = [:]
 	private var activePage: SpacePageView?
-	private let spaceBarStack = NSStackView.make(.horizontal, spacing: 6)
-	private var spaceBarItems: [(id: UUID, button: ClickableView, label: NSTextField)] = []
+	let spaceBar = SpaceBarView()
+	let spaceIconPicker = EmojiPickerAnchorView()
 	private let addSpaceButton = HoverIconButton(cornerRadius: 8)
 	private(set) lazy var downloadsTray = SidebarDownloadsTrayView(downloadManager: downloadManager, includePrivate: store.isPrivate)
 	private let footerBackdrop = SidebarFooterBackdropView()
@@ -148,20 +165,90 @@ final class SidebarViewController: NSViewController {
 
 	private var activePopover: (popover: NSPopover, kind: ActivePopoverKind)?
 	private var lastSpaceChrome: SpaceChromeKey?
+	private var currentPalette: SpacePalette?
 	private var lastAddressURL: String?
 	private var lastRowIndicators: [UUID: TabRowIndicator] = [:]
 	private weak var toolbarWebView: MosaicWebView?
 	private var toolbarObservations: [NSKeyValueObservation] = []
-	private var currentPalette: SpacePalette = .defaultGraphite
+	private let draftState = SidebarDraftState()
 	private var activeTransition: SpaceTransition?
+	private let newSpaceAnimation = LayerAnimationSession()
+	private var clearTodayToastToken: UUID?
 	private var swipeTracker = SidebarSpaceSwipeTracker()
+	private let rootHoverView = HoverTrackView()
+	private(set) var isSidebarHovered = false
+
+	var activeNewSpaceDraft: NewSpaceDraft? {
+		draftState.draft
+	}
+
+	var isCreatingSpace: Bool {
+		draftState.draft != nil
+	}
+
+	var isRenamingSpace: Bool {
+		activePage?.isRenamingSpace == true
+	}
+
+	var isPickingSpaceIcon: Bool {
+		spaceIconPicker.isActive
+	}
+
+	var presentedPopover: NSPopover? {
+		activePopover?.popover
+	}
+
+	func cancelRenamingSpace() {
+		activePage?.endSpaceRename(commit: false)
+	}
+
+	func endPickingSpaceIcon() {
+		spaceIconPicker.dismiss()
+	}
+
+	func handleEscape() -> Bool {
+		if isCreatingSpace {
+			cancelNewSpace(); return true
+		}
+		if isRenamingSpace {
+			cancelRenamingSpace(); return true
+		}
+		if isPickingSpaceIcon {
+			endPickingSpaceIcon(); return true
+		}
+		if downloadsTray.isVisible {
+			downloadsTray.dismiss(); return true
+		}
+		return false
+	}
+
+	private var canAnimateTransitions: Bool {
+		view.canAnimateMotion
+	}
+
+	var effectiveTheme: SpaceTheme {
+		draftState.draft?.theme ?? store.activeSpace?.theme ?? .default
+	}
+
+	var effectivePalette: SpacePalette {
+		SpacePalette(theme: effectiveTheme)
+	}
+
+	func canStepFromNewSpace(delta: Int) -> Bool {
+		draftState.draft?.canStep(delta: delta, in: store.spaces) ?? false
+	}
 
 	var extensionAnchorView: NSView {
 		addressContainer
 	}
 
+	var isDraggingSpaceBar: Bool {
+		spaceBar.isDragging
+	}
+
 	var preventsHoverSidebarCollapse: Bool {
-		downloadsTray.isInteracting || isUpdateHintInteracting || agentPopover.isVisible || activePopover?.popover.isShown == true || activeTransition?.isDragging == true || activePage?.isDraggingTab == true
+		isCreatingSpace || isRenamingSpace || isPickingSpaceIcon || isMenuOpen || activePopover?.popover.isShown == true || agentPopover.isVisible
+			|| downloadsTray.isInteracting || isUpdateHintInteracting || activeTransition?.isDragging == true || activePage?.isDraggingTab == true || spaceBar.isDragging
 	}
 
 	var peekIndicators: [UUID: ActivePeekIndicator] = [:] {
@@ -187,9 +274,11 @@ final class SidebarViewController: NSViewController {
 	}
 
 	override func loadView() {
-		let container = NSView()
-		container.wantsLayer = true
-		view = container
+		rootHoverView.wantsLayer = true
+		rootHoverView.onHoverChanged = { [weak self] inside in
+			self?.setSidebarHovered(inside, animated: true)
+		}
+		view = rootHoverView
 	}
 
 	override func viewDidLoad() {
@@ -198,16 +287,45 @@ final class SidebarViewController: NSViewController {
 		startObserving()
 	}
 
+	override func viewWillLayout() {
+		super.viewWillLayout()
+		updateToolbarLayout()
+	}
+
 	override func viewDidLayout() {
 		super.viewDidLayout()
 		updateAddressFadeMask()
+	}
+
+	private func updateToolbarLayout() {
 		toolbarAligner.align(in: view, barHeight: 32, minTop: 5, leadingGap: 10)
+		guard view.bounds.width > 0 else { return }
+		// Collapse sidebarToggle + reload into the overflow menu once the 32pt nav group (3×32 + 2×2 + 6 inset) would touch sidebarToggleButton (32 + 2 gap).
+		let compact = view.bounds.width < toolbarAligner.lastLeading + 140
+		guard compact != isCompactToolbar else { return }
+		isCompactToolbar = compact
+		sidebarToggleButton.isHidden = compact
+		reloadButton.isHidden = compact
+		moreButton.isHidden = !compact
+		let buttonSize: CGFloat = compact ? 26 : 32
+		let arrowConfig = NSImage.SymbolConfiguration(pointSize: compact ? 14 : 16, weight: .medium)
+		for button in [backButton, forwardButton] {
+			button.snp.updateConstraints { $0.size.equalTo(buttonSize) }
+			button.symbolConfiguration = arrowConfig
+			button.layer?.cornerRadius = compact ? 7 : 8
+		}
 	}
 
 	override func viewWillDisappear() {
 		super.viewWillDisappear()
+		setSidebarHovered(false, animated: false)
 		dismissTransientUI()
-		cancelSpaceTransition()
+	}
+
+	func setSidebarHovered(_ hovered: Bool, animated: Bool) {
+		guard isSidebarHovered != hovered else { return }
+		isSidebarHovered = hovered
+		activePage?.setSidebarHovered(hovered, animated: animated)
 	}
 
 	// MARK: - Public Controls & Popovers
@@ -218,7 +336,17 @@ final class SidebarViewController: NSViewController {
 		current.popover.close()
 	}
 
-	func dismissTransientUI() {
+	func dismissTransientUI(keeping kept: TransientMode? = nil) {
+		activePage?.endSpaceRename(commit: true)
+		endPickingSpaceIcon()
+		spaceBar.finishDrag(commit: false)
+		if kept != .spaceTransition {
+			cancelSpaceTransition()
+		}
+		if kept != .newSpace {
+			newSpaceAnimation.finishPending()
+			cancelNewSpace(animated: false)
+		}
 		downloadsTray.dismiss(animated: false)
 		agentPopover.dismiss(animated: false)
 		closeActivePopover()
@@ -235,6 +363,40 @@ final class SidebarViewController: NSViewController {
 		store.setPinnedExpanded(!space.isPinnedExpanded, for: space.id)
 		activePage?.updateSpaceHeaderAppearance(animated: true)
 		activePage?.reloadOutline()
+	}
+
+	func clearTodayTabs(in targetSpaceID: Space.ID? = nil) {
+		guard let spaceID = targetSpaceID ?? store.activeSpaceID else { return }
+		let today = store.todayTabs(in: spaceID)
+		guard !today.isEmpty else { return }
+		store.removeTabsAfterConfirmingUnload(
+			today, partial: true, in: spaceID,
+			willRemove: { [weak self] _ in
+				if let self, spaceID == self.store.activeSpaceID {
+					self.activePage?.pendingOutlineTransition = .clearToday
+				}
+			},
+			didRemove: { [weak self] _ in
+				guard let self else { return }
+				self.clearTodayToastToken = self.host?.showToast(Self.clearTodayToastSegments)
+			}
+		)
+	}
+
+	func undoLastClose() {
+		let previousPage = activePage
+		previousPage?.pendingOutlineTransition = .restoreTabs
+		guard !store.undoLastClose().isEmpty else {
+			previousPage?.pendingOutlineTransition = nil
+			return
+		}
+		if previousPage?.spaceID != store.activeSpaceID {
+			previousPage?.pendingOutlineTransition = nil
+		}
+		if let token = clearTodayToastToken {
+			clearTodayToastToken = nil
+			host?.dismissToast(animated: true, token: token)
+		}
 	}
 
 	func revealTabInSidebar(_ tabID: UUID) {
@@ -260,19 +422,267 @@ final class SidebarViewController: NSViewController {
 		page.scrollTabIntoView(tabID)
 	}
 
-	func presentSpaceEditor(editing space: Space? = nil, relativeTo anchor: NSView? = nil) {
-		guard !store.isPrivate else { return }
+	func presentSpaceIconPicker(for spaceID: Space.ID, relativeTo anchor: NSView? = nil) {
+		guard !store.isPrivate, store.spaces[id: spaceID] != nil else { return }
+		dismissTransientUI()
 		host?.showHoverSidebar()
-		closeActivePopover()
-		let editor = SpaceEditorView(store: store, editingSpace: space) { [weak self] in self?.closeActivePopover() }
-		let targetAnchor = anchor ?? (space == nil ? addSpaceButton : (activePage?.spaceHeaderRow ?? view))
-		activePopover = (NSPopover.showSwiftUI(editor, of: targetAnchor, preferredEdge: .maxY, delegate: self), .other)
+		let targetAnchor = anchor ?? activePage?.spaceHeaderBadge ?? view
+		spaceIconPicker.onInsert = { [weak self] emoji in
+			guard let self else { return }
+			self.store.updateSpace(spaceID, iconName: emoji)
+			self.spaceIconPicker.dismiss()
+		}
+		spaceIconPicker.onDelete = nil
+		spaceIconPicker.onSubmit = nil
+		spaceIconPicker.onCancel = nil
+		spaceIconPicker.presentCharacterPalette(relativeTo: targetAnchor, deferOrderFront: true)
 	}
 
-	func promptNewFolder(parentFolderID: UUID? = nil) {
+	private func presentDraftIconPicker(for draft: NewSpaceDraft, relativeTo anchor: NSView) {
+		spaceIconPicker.onInsert = { [weak self, weak draft] emoji in
+			draft?.pickedEmoji = emoji
+			self?.spaceIconPicker.dismiss()
+			draft?.focusTick &+= 1
+		}
+		spaceIconPicker.onDelete = { [weak draft] in draft?.pickedEmoji = nil }
+		spaceIconPicker.onSubmit = { [weak draft] in draft?.submitCreate() }
+		spaceIconPicker.onCancel = { [weak self] in self?.cancelNewSpace() }
+		spaceIconPicker.presentCharacterPalette(relativeTo: anchor)
+	}
+
+	func presentSpaceThemePicker(for space: Space, relativeTo anchor: NSView? = nil, preferredEdge: NSRectEdge = .minY) {
+		guard !store.isPrivate else { return }
+		dismissTransientUI()
+		host?.showHoverSidebar()
+		let spaceID = space.id
+		let picker = SpaceThemePopoverView(store: store, spaceID: spaceID) { [weak self] theme in
+			guard let self else { return }
+			if spaceID == self.store.activeSpaceID {
+				let duration: CFTimeInterval = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : SpaceThemeSwatches.blendDuration
+				self.host?.prepareAnimatedThemeTransition(duration: duration)
+			}
+			self.store.updateSpace(spaceID, theme: theme)
+		}
+		let targetAnchor = anchor ?? activePage?.spaceHeaderRow ?? view
+		activePopover = (NSPopover.showSwiftUI(picker, of: targetAnchor, preferredEdge: preferredEdge, delegate: self), .other)
+	}
+
+	// MARK: - In-Sidebar New Space Experience
+
+	private var standardChromeViews: [NSView] {
+		[addressContainer, downloadsTray.anchorView, addSpaceButton, footerHost]
+	}
+
+	func presentNewSpace() {
+		guard !store.isPrivate, draftState.draft == nil,
+		      let current = store.activeSpace,
+		      let originIndex = store.spaces.index(id: current.id) else { return }
+		newSpaceAnimation.finishPending()
+		dismissTransientUI(keeping: .newSpace)
+		host?.showHoverSidebar()
+
+		let pageOne = SpaceTheme.presetPages[0].presets
+		let initialTheme = (Array(pageOne.reversed()) + SpaceTheme.presets)
+			.first { $0.id != current.theme.id } ?? pageOne[0]
+
+		let draft = NewSpaceDraft(
+			originSpaceID: current.id,
+			insertIndex: originIndex + 1,
+			initialProfileID: current.profileID,
+			initialTheme: initialTheme
+		)
+		draft.onSelectTheme = { [weak self] next in
+			guard let self, self.isCreatingSpace else { return }
+			self.newSpaceHost?.appearance = SpacePalette(theme: next).appearance
+			self.host?.prepareAnimatedThemeTransition(duration: self.canAnimateTransitions ? SpaceThemeSwatches.blendDuration : 0)
+		}
+		draft.onCancel = { [weak self] in self?.cancelNewSpace() }
+		draft.onCreate = { [weak self] in self?.commitNewSpace() }
+
+		let hostView = NSHostingView(rootView: NewSpacePageView(store: store, draft: draft) { [weak self, weak draft] anchor in
+			guard let self, let draft else { return }
+			self.presentDraftIconPicker(for: draft, relativeTo: anchor)
+		})
+		hostView.wantsLayer = true
+		hostView.safeAreaRegions = []
+		hostView.translatesAutoresizingMaskIntoConstraints = true
+		hostView.autoresizingMask = [.width, .height]
+		hostView.appearance = draft.palette.appearance
+
+		let canAnimate = canAnimateTransitions && newSpaceClipView.bounds.width > 1
+		host?.prepareAnimatedThemeTransition(duration: canAnimate ? 0.32 : 0)
+		newSpaceHost = hostView
+		draftState.draft = draft
+
+		newSpaceClipView.isHidden = false
+		hostView.frame = newSpaceClipView.bounds
+		newSpaceClipView.addSubview(hostView)
+		hostView.layoutSubtreeIfNeeded()
+
+		rebuildSpaceBar(activeSpaceID: nil, palette: draft.palette, animateSelection: canAnimate, draftDotAt: draft.insertIndex)
+		updateBottomBarDivider(animated: canAnimate)
+		footerBackdrop.setVisible(false, animated: canAnimate)
+		NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+
+		slideNewSpace(entering: true, pageView: hostView, spacePage: activePage, direction: -1, animated: canAnimate)
+	}
+
+	func cancelNewSpace(to targetSpaceID: UUID? = nil, animated: Bool = true) {
+		guard let draft = draftState.draft, let hostView = newSpaceHost else { return }
+		newSpaceAnimation.finishPending()
+		endPickingSpaceIcon()
+		view.window?.makeFirstResponder(nil)
+
+		let targetID = targetSpaceID ?? draft.originSpaceID
+		let targetSpace = store.spaces[id: targetID] ?? store.activeSpace
+		let direction = draft.slideDirection(to: targetSpace?.id, in: store.spaces)
+		let canAnimate = animated && canAnimateTransitions && newSpaceClipView.bounds.width > 1
+
+		host?.prepareAnimatedThemeTransition(duration: canAnimate ? 0.32 : 0)
+		newSpaceHost = nil
+		draftState.draft = nil
+		if let targetSpace, targetSpace.id != store.activeSpaceID {
+			store.selectSpace(targetSpace.id)
+		}
+		if let targetSpace {
+			rebuildSpaceBar(activeSpaceID: targetSpace.id, palette: targetSpace.palette)
+		}
+
+		activePage?.isHidden = false
+		let incoming = targetSpace.map(ensureActivePage(for:))
+		incoming?.isHidden = false
+		setStandardChromeHidden(false)
+		footerBackdrop.setVisible(hasFooterContent, animated: canAnimate)
+		updateBottomBarDivider(animated: canAnimate)
+
+		slideNewSpace(entering: false, pageView: hostView, spacePage: incoming, direction: direction, animated: canAnimate)
+	}
+
+	private func commitNewSpace() {
+		guard let draft = draftState.draft, let hostView = newSpaceHost,
+		      let name = draft.trimmedName,
+		      let targetProfileID = store.resolvedProfile(for: draft.selectedProfileID)?.id ?? store.activeProfile?.id else { return }
+		newSpaceAnimation.finishPending()
+		endPickingSpaceIcon()
+		view.window?.makeFirstResponder(nil)
+		let firstRowRect = draft.nameRowAnchor.map { view.convert($0.bounds, from: $0) } ?? .zero
+		let hadCustomEmoji = draft.pickedEmoji != nil
+
+		newSpaceHost = nil
+		draftState.draft = nil
+		guard let created = store.createSpace(
+			name: name, iconName: draft.pickedEmoji ?? "🌐",
+			theme: draft.theme, profileID: targetProfileID,
+			insertAfter: draft.originSpaceID
+		) else { return }
+
+		let canAnimate = canAnimateTransitions && firstRowRect.width > 0
+		let palette = created.palette
+		lastSpaceChrome = SpaceChromeKey(space: created)
+
+		activePage?.isHidden = false
+		activePage?.endTransition(refresh: false)
+		let targetPage = ensureActivePage(for: created)
+		targetPage.isHidden = false
+		rebuildSpaceBar(activeSpaceID: created.id, palette: palette)
+		if canAnimate, let createdIndex = store.spaces.index(id: created.id) {
+			spaceBar.animateCreated(at: createdIndex, palette: palette)
+		}
+		setStandardChromeHidden(false)
+		view.layoutSubtreeIfNeeded()
+		NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+
+		let cleanup: @MainActor () -> Void = { [weak self, weak targetPage] in
+			guard let self else { return }
+			CATransaction.withoutAnimation {
+				targetPage?.endTransition(refresh: true)
+				hostView.layer?.removeAnimation(forKey: "newSpaceOpacity")
+				hostView.removeFromSuperview()
+				self.newSpaceClipView.isHidden = true
+				self.resetChromeAnimationLayers()
+			}
+			self.footerBackdrop.setVisible(self.hasFooterContent, animated: false)
+			self.updateBottomBarDivider(animated: false)
+			self.host?.transientSidebarUIDidDismiss()
+		}
+		guard canAnimate else { cleanup(); return }
+
+		draft.isCommitting = true
+		hostView.layoutSubtreeIfNeeded()
+		targetPage.beginTransition(activeTabID: store.activeTabID)
+		newSpaceAnimation.run({
+			hostView.layer?.animate("opacity", from: Float(1), to: Float(0), duration: 0.14, timing: .mosaicEaseOut, key: "newSpaceOpacity")
+			targetPage.animateFlipIn(from: firstRowRect, in: view, hadCustomEmoji: hadCustomEmoji)
+			for v in standardChromeViews where !v.isHidden {
+				v.wantsLayer = true
+				v.layer?.animate("opacity", from: Float(0), to: Float(1), duration: 0.20, delay: 0.06, timing: .mosaicEaseOut, key: "newSpaceOpacity")
+			}
+		}, onComplete: cleanup)
+	}
+
+	private func slideNewSpace(entering: Bool, pageView: NSView, spacePage: SpacePageView?, direction: CGFloat, animated: Bool) {
+		let cleanup: @MainActor () -> Void = { [weak self, weak spacePage] in
+			guard let self else { return }
+			CATransaction.withoutAnimation {
+				pageView.layer?.removeAnimation(forKey: "spaceSlide")
+				pageView.layer?.transform = CATransform3DIdentity
+				self.resetChromeAnimationLayers()
+				if entering {
+					self.setStandardChromeHidden(true)
+					spacePage?.endTransition(refresh: false)
+					spacePage?.isHidden = true
+				} else {
+					pageView.removeFromSuperview()
+					self.newSpaceClipView.isHidden = true
+					spacePage?.endTransition(refresh: true)
+				}
+			}
+			if !entering {
+				self.host?.transientSidebarUIDidDismiss()
+			}
+		}
+		guard animated else { cleanup(); return }
+
+		let stride = spaceCarouselClipView.bounds.width + Self.spacePageGap
+		let (hostFrom, hostTo): (CGFloat, CGFloat) = entering ? (stride, 0) : (0, direction * stride)
+		let (spaceFrom, spaceTo): (CGFloat, CGFloat) = entering ? (0, -stride) : (-direction * stride, 0)
+		let (alphaFrom, alphaTo): (Float, Float) = entering ? (1, 0) : (0, 1)
+
+		spacePage?.beginTransition(activeTabID: store.activeTabID)
+		spacePage?.setSlideOffset(spaceFrom)
+		pageView.layer?.transform = CATransform3DMakeTranslation(hostFrom, 0, 0)
+
+		newSpaceAnimation.run({
+			pageView.layer?.animateSpaceSlide(from: hostFrom, to: hostTo, keyPath: "transform.translation.x")
+			spacePage?.animateSlide(from: spaceFrom, to: spaceTo, initialVelocity: 0)
+			addressContainer.layer?.animateSpaceSlide(from: spaceFrom, to: spaceTo, keyPath: "transform.translation.x", key: "newSpaceSlide")
+			for v in standardChromeViews where !v.isHidden {
+				v.wantsLayer = true
+				let duration: CFTimeInterval = entering ? (v === addressContainer ? 0.14 : 0.12) : 0.16
+				v.layer?.animate("opacity", from: alphaFrom, to: alphaTo, duration: duration, timing: .mosaicEaseOut, key: "newSpaceOpacity")
+			}
+		}, onComplete: cleanup)
+	}
+
+	private func resetChromeAnimationLayers() {
+		addressContainer.layer?.removeAnimation(forKey: "newSpaceSlide")
+		addressContainer.layer?.transform = CATransform3DIdentity
+		for v in standardChromeViews {
+			v.layer?.removeAnimation(forKey: "newSpaceOpacity")
+			v.layer?.opacity = 1
+		}
+	}
+
+	private func setStandardChromeHidden(_ hidden: Bool) {
+		for v in standardChromeViews {
+			v.isHidden = hidden || (v === addSpaceButton && store.isPrivate)
+		}
+	}
+
+	func promptNewFolder(in spaceID: UUID? = nil, parentFolderID: UUID? = nil) {
 		guard !store.isPrivate else { return }
 		NSAlert.promptText(title: "New Folder", placeholder: "Folder name", confirmTitle: "Create", in: view.window) { [weak self] in
-			_ = self?.store.createFolder(name: $0, parentFolderID: parentFolderID)
+			_ = self?.store.createFolder(name: $0, in: spaceID, parentFolderID: parentFolderID)
 		}
 	}
 
@@ -291,19 +701,23 @@ final class SidebarViewController: NSViewController {
 	}
 
 	override func swipe(with event: NSEvent) {
-		guard !store.isPrivate, store.spaces.count > 1, event.deltaX != 0 else { super.swipe(with: event); return }
+		guard !store.isPrivate, (store.spaces.count > 1 || isCreatingSpace), event.deltaX != 0 else { super.swipe(with: event); return }
 		transitionToAdjacentSpace(delta: event.deltaX > 0 ? -1 : 1)
 	}
 
 	@discardableResult
 	func handleSidebarScrollWheel(_ event: NSEvent) -> Bool {
-		guard !store.isPrivate, store.spaces.count > 1 else { return false }
+		guard !store.isPrivate, store.spaces.count > 1 || isCreatingSpace else { return false }
 		if activeTransition?.isDragging == true {
 			return true
 		}
 		switch swipeTracker.process(deltaX: event.scrollingDeltaX, deltaY: event.scrollingDeltaY, phase: event.phase, momentumPhase: event.momentumPhase, timestamp: event.timestamp) {
 			case .passThrough: return false
 			case .beginFluidSwipe:
+				if isCreatingSpace {
+					transitionToAdjacentSpace(delta: event.scrollingDeltaX > 0 ? -1 : 1)
+					return true
+				}
 				guard event.hasPreciseScrollingDeltas, event.phase == .began || event.phase == .changed, spaceCarouselClipView.bounds.width > 1 else { return false }
 				beginInteractiveSpaceSwipe(with: event)
 				return true
@@ -320,20 +734,34 @@ final class SidebarViewController: NSViewController {
 	}
 
 	func transitionToAdjacentSpace(delta: Int, animated: Bool = true) {
+		if let draft = draftState.draft {
+			if let targetID = draft.targetSpaceID(stepping: delta, in: store.spaces) {
+				cancelNewSpace(to: targetID, animated: animated)
+			} else if animated, canAnimateTransitions, let layer = newSpaceHost?.layer {
+				layer.animateKeyframes("transform.translation.x", values: [0, -18, 0], keyTimes: [0, 0.35, 1], duration: 0.24, key: "spaceEdgeBounce")
+			}
+			return
+		}
 		if let target = store.adjacentSpace(delta: delta) {
 			transitionToSpace(target.id, animated: animated)
-		} else if animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, let layer = activePage?.layer {
+		} else if animated, canAnimateTransitions, let layer = activePage?.layer {
 			layer.animateKeyframes("transform.translation.x", values: [0, (delta > 0 ? -1 : 1) * 18, 0], keyTimes: [0, 0.35, 1], duration: 0.24, key: "spaceEdgeBounce")
 		}
 	}
 
 	func transitionToSpace(_ targetSpaceID: UUID, animated: Bool = true, pinSharedFavorites: Bool = true, revealTabID: UUID? = nil) {
+		if isCreatingSpace {
+			cancelNewSpace(to: targetSpaceID, animated: animated)
+			if let revealTabID {
+				activePage?.scrollTabIntoView(revealTabID)
+			}
+			return
+		}
 		guard let current = store.activeSpace, current.id != targetSpaceID,
 		      let fromIndex = store.spaces.index(id: current.id),
 		      let toIndex = store.spaces.index(id: targetSpaceID),
 		      let target = store.spaces[id: targetSpaceID] else { return }
-		let canAnimate = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-			&& view.window?.isVisible == true && spaceCarouselClipView.bounds.width > 1
+		let canAnimate = animated && canAnimateTransitions && spaceCarouselClipView.bounds.width > 1
 		let direction: CGFloat = toIndex > fromIndex ? -1 : 1
 		guard canAnimate, let transition = beginSpaceTransition(current: current, candidateNeighbors: [target], pinSharedFavorites: pinSharedFavorites) else {
 			cancelSpaceTransition()
@@ -388,7 +816,7 @@ final class SidebarViewController: NSViewController {
 			let page = cachedOrCreatePage(for: space, selectionOverride: .frozen(neighborActiveTab))
 			page.frame = spaceCarouselClipView.bounds
 			page.setSlideOffset(slot * transition.stride)
-			page.appearance = NSAppearance(named: page.palette.isDark ? .darkAqua : .aqua)
+			page.appearance = page.palette.appearance
 			page.favoritesGrid.alphaValue = (transition.splitFavorites && space.profileID == transition.currentSpace.profileID) ? 0 : 1
 			if page.superview !== spaceCarouselClipView {
 				spaceCarouselClipView.addSubview(page)
@@ -534,14 +962,7 @@ final class SidebarViewController: NSViewController {
 	}
 
 	private func setSpaceBarAlphas(source: UUID? = nil, target: UUID? = nil, fraction: CGFloat = 0) {
-		let activeID = store.activeSpaceID
-		for item in spaceBarItems {
-			if let source, let target {
-				item.label.alphaValue = item.id == source ? (1 - 0.55 * fraction) : (item.id == target ? (0.45 + 0.55 * fraction) : 0.45)
-			} else {
-				item.label.alphaValue = item.id == activeID ? 1.0 : 0.45
-			}
-		}
+		spaceBar.setSwipeProgress(source: source, target: target, fraction: fraction)
 	}
 
 	// MARK: - Reactive State & Chrome Updates
@@ -563,6 +984,7 @@ final class SidebarViewController: NSViewController {
 		page.frame = spaceCarouselClipView.bounds
 		spaceCarouselClipView.addSubview(page)
 		activePage = page
+		page.setSidebarHovered(isSidebarHovered, animated: false)
 		updateBottomBarDivider(animated: false)
 		return page
 	}
@@ -581,12 +1003,14 @@ final class SidebarViewController: NSViewController {
 		guard let webView else {
 			backButton.isEnabled = false
 			forwardButton.isEnabled = false
+			reloadButton.isEnabled = false
 			reloadButton.setReloadIcon(isLoading: false)
 			updateAddressField()
 			return
 		}
 		backButton.isEnabled = webView.canGoBack
 		forwardButton.isEnabled = webView.canGoForward
+		reloadButton.isEnabled = true
 		reloadButton.setReloadIcon(isLoading: webView.isLoading)
 		updateAddressField()
 		toolbarObservations = [
@@ -597,36 +1021,53 @@ final class SidebarViewController: NSViewController {
 		]
 	}
 
+	private func applyChromePalette(_ palette: SpacePalette) {
+		currentPalette = palette
+		let toolbarTint = palette.primaryText.withAlphaComponent(0.78)
+		for btn in [sidebarToggleButton, backButton, forwardButton, reloadButton, moreButton] {
+			btn.contentTintColor = toolbarTint
+			btn.hoverFill = palette.hoverFill
+		}
+		addSpaceButton.contentTintColor = palette.secondaryText
+		addSpaceButton.hoverFill = palette.hoverFill
+		downloadsTray.applyPalette(palette)
+		bottomBarDivider.layer?.backgroundColor = palette.hairline.cgColor
+		footerBackdrop.applyPalette(palette)
+		footerHost.appearance = palette.appearance
+		newSpaceHost?.appearance = palette.appearance
+		addressBarLabel.applyPalette(palette)
+		for btn in [copyURLButton, siteControlsButton] {
+			btn.contentTintColor = toolbarTint
+			btn.hoverFill = palette.pillHoverFill
+		}
+		spaceBar.applyPalette(palette)
+		updateAddressOverlay()
+	}
+
 	private func startObserving() {
 		observe { [weak self] in
+			guard let self else { return }
+			let palette = self.effectivePalette
+			guard self.currentPalette != palette else { return }
+			self.applyChromePalette(palette)
+		}
+		observe { [weak self] in
 			guard let self, let space = self.store.activeSpace else { return }
-			let key = SpaceChromeKey(id: space.id, profileID: space.profileID, name: space.name, iconName: space.iconName, tintHex: space.tintHex, accentHex: space.accentHex)
+			let key = SpaceChromeKey(space: space)
 			guard self.lastSpaceChrome != key else { return }
+			let previousSpaceID = self.lastSpaceChrome?.id
 			self.lastSpaceChrome = key
-			let palette = space.palette
-			self.currentPalette = palette
-			let toolbarTint = palette.primaryText.withAlphaComponent(0.78)
-			for btn in [self.sidebarToggleButton, self.backButton, self.forwardButton, self.reloadButton] {
-				btn.contentTintColor = toolbarTint
-				btn.hoverFill = palette.hoverFill
-			}
-			self.addSpaceButton.contentTintColor = palette.secondaryText
-			self.addSpaceButton.hoverFill = palette.hoverFill
-			self.downloadsTray.applyPalette(palette)
-			self.bottomBarDivider.layer?.backgroundColor = palette.hairline.cgColor
-			self.footerBackdrop.applyPalette(palette)
-			self.footerHost.appearance = NSAppearance(named: palette.isDark ? .darkAqua : .aqua)
-			self.addressBarLabel.applyPalette(palette)
-			for btn in [self.copyURLButton, self.siteControlsButton] {
-				btn.contentTintColor = toolbarTint
-				btn.hoverFill = palette.pillHoverFill
+			if self.isCreatingSpace {
+				if previousSpaceID != nil, previousSpaceID != space.id {
+					self.cancelNewSpace(to: space.id, animated: false)
+				}
+				return
 			}
 			if self.activeTransition == nil {
 				self.ensureActivePage(for: space).applySpaceHeader(for: space)
 			} else {
 				self.markInactivePagesDirty(includeActive: true)
 			}
-			self.updateAddressOverlay()
 		}
 		observe { [weak self] in
 			guard let self else { return }
@@ -638,7 +1079,7 @@ final class SidebarViewController: NSViewController {
 		observe { [weak self] in
 			guard let self, let space = self.store.activeSpace else { return }
 			_ = (self.store.activeTabID, self.store.activeTab != nil, self.extensionManager?.pinnedActionRevision)
-			let palette = space.palette
+			let palette = self.effectivePalette
 			self.pinnedExtensionsBar.update(
 				extensionManager: self.extensionManager, profileID: space.profileID, activeTabID: self.store.activeTabID,
 				isVisible: self.store.activeTab != nil, buttonSize: CGSize(width: 28, height: 28),
@@ -653,13 +1094,21 @@ final class SidebarViewController: NSViewController {
 			guard let self, let space = self.store.activeSpace else { return }
 			let validSpaceIDs = Set(self.store.spaces.map(\.id))
 			self.cachedPages = self.cachedPages.filter { validSpaceIDs.contains($0.key) || $0.value === self.activePage }
-			self.rebuildSpaceBar(activeSpaceID: space.id, palette: space.palette)
+			self.rebuildSpaceBar(
+				activeSpaceID: self.isCreatingSpace ? nil : space.id,
+				palette: self.effectivePalette,
+				draftDotAt: self.draftState.draft?.insertIndex
+			)
+			if self.spaceIconPicker.isActive, self.spaceIconPicker.anchorView?.window == nil {
+				self.endPickingSpaceIcon()
+			}
 		}
 		observe { [weak self] in
 			guard let self, let space = self.store.activeSpace else { return }
 			_ = (self.store.tabs, self.store.folders, self.store.activeTabID)
-			self.markInactivePagesDirty(includeActive: self.activeTransition != nil)
-			if self.activeTransition == nil {
+			let deferred = self.activeTransition != nil || self.isCreatingSpace
+			self.markInactivePagesDirty(includeActive: deferred)
+			if !deferred {
 				self.ensureActivePage(for: space).reloadContent(for: space)
 			}
 		}
@@ -704,7 +1153,8 @@ final class SidebarViewController: NSViewController {
 		}
 		let popoverActive = (activePopover?.kind == .siteControls || activePopover?.kind == .translation) && activePopover?.popover.isShown == true
 		let active = addressContainer.isHovered || popoverActive
-		addressContainer.layer?.backgroundColor = (active ? currentPalette.overlay(dark: 0.095, light: 0.08) : currentPalette.pillFill).cgColor
+		let palette = currentPalette ?? .default
+		addressContainer.layer?.backgroundColor = (active ? palette.overlay(dark: 0.095, light: 0.08) : palette.pillFill).cgColor
 		copyURLButton.isHidden = !hasURL
 		siteControlsButton.isHidden = !showSiteControls
 		let showOverlay = hasActivePage && active && (hasURL || showSiteControls || !pinnedExtensionsBar.isHidden)
@@ -721,50 +1171,22 @@ final class SidebarViewController: NSViewController {
 		addressBarLabel.updateTrailingFade(clearTrailing: clearTrailing)
 	}
 
-	private func rebuildSpaceBar(activeSpaceID: UUID, palette: SpacePalette) {
-		addSpaceButton.isHidden = store.isPrivate
+	private func rebuildSpaceBar(
+		activeSpaceID: UUID?, palette: SpacePalette,
+		animateSelection: Bool? = nil, draftDotAt insertIndex: Int? = nil
+	) {
+		addSpaceButton.isHidden = store.isPrivate || isCreatingSpace
 		guard !store.isPrivate else {
-			if !spaceBarItems.isEmpty {
-				spaceBarStack.clearArrangedSubviews(); spaceBarItems.removeAll()
-			}
+			spaceBar.clear()
 			return
 		}
-		if spaceBarItems.map(\.id) != store.spaces.map(\.id) {
-			spaceBarStack.clearArrangedSubviews()
-			spaceBarItems.removeAll()
-			for space in store.spaces {
-				let button = ClickableView()
-				button.styleRounded(radius: 8, fill: .clear)
-				let label = NSTextField(labelWithString: space.iconName)
-				label.font = .systemFont(ofSize: 14)
-				label.alignment = .center
-				label.wantsLayer = true
-				button.addSubview(label)
-				button.snp.makeConstraints { $0.size.equalTo(28) }
-				label.snp.makeConstraints { $0.center.equalToSuperview() }
-				let spaceID = space.id
-				button.onClick = { [weak self] in self?.transitionToSpace(spaceID) }
-				button.contextMenuProvider = { [weak self, weak button] in
-					let menu = NSMenu()
-					menu.addAction("Edit Space…") {
-						if let self, let current = self.store.spaces[id: spaceID] {
-							self.presentSpaceEditor(editing: current, relativeTo: button)
-						}
-					}
-					return menu
-				}
-				spaceBarStack.addArrangedSubview(button)
-				spaceBarItems.append((spaceID, button, label))
-			}
-		}
-		for (item, space) in zip(spaceBarItems, store.spaces) {
-			let selected = space.id == activeSpaceID
-			item.button.hoverFill = palette.hoverFill
-			item.button.toolTip = space.name
-			item.label.stringValue = space.iconName
-			item.label.alphaValue = selected ? 1.0 : 0.45
-			item.label.contentFilters = selected ? [] : [Self.grayscaleFilter]
-		}
+		spaceBar.update(
+			spaces: store.spaces.elements,
+			activeSpaceID: activeSpaceID,
+			palette: palette,
+			animateSelection: animateSelection ?? (activeTransition?.isDragging != true),
+			draftDotAt: insertIndex
+		)
 	}
 
 	// MARK: - View Setup & Layout
@@ -774,8 +1196,14 @@ final class SidebarViewController: NSViewController {
 		backButton.configureIcon(symbol: "arrow.left", pointSize: 16, weight: .medium, tooltip: "Back (⌘[)", size: 32) { PageAction.goBack.send() }
 		forwardButton.configureIcon(symbol: "arrow.right", pointSize: 16, weight: .medium, tooltip: "Forward (⌘])", size: 32) { PageAction.goForward.send() }
 		reloadButton.configureIcon(symbol: "arrow.clockwise", pointSize: 16, weight: .medium, tooltip: "Reload (⌘R)", size: 32) { [weak self] in self?.host?.activeTargetWebView?.reloadOrStop() }
+		moreButton.configureIcon(symbol: "ellipsis", pointSize: 14, weight: .semibold, tooltip: "More", size: 26) { [weak self] in
+			guard let self else { return }
+			self.popUpSidebarMenu(self.makeToolbarOverflowMenu(), below: self.moreButton)
+		}
+		moreButton.isHidden = true
 		backButton.isEnabled = false
 		forwardButton.isEnabled = false
+		reloadButton.isEnabled = false
 		backButton.pressEffect = .nudgeLeft
 		forwardButton.pressEffect = .nudgeRight
 		reloadButton.pressEffect = .rotateClockwise
@@ -783,10 +1211,8 @@ final class SidebarViewController: NSViewController {
 		backButton.contextMenuProvider = { [weak self] in self?.makeHistoryMenu(isBack: true) }
 		forwardButton.onLongPress = { [weak self] in self?.showHistoryMenu(isBack: false) }
 		forwardButton.contextMenuProvider = { [weak self] in self?.makeHistoryMenu(isBack: false) }
-		let spacer = NSView()
-		spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-		for item in [sidebarToggleButton, spacer, backButton, forwardButton, reloadButton] {
-			toolbarStack.addArrangedSubview(item)
+		for item in [backButton, forwardButton, reloadButton, moreButton] {
+			navStack.addArrangedSubview(item)
 		}
 
 		addressContainer.styleRounded(radius: 10, clips: true)
@@ -825,36 +1251,70 @@ final class SidebarViewController: NSViewController {
 				self.host?.transientSidebarUIDidDismiss()
 			}
 		}
-		addSpaceButton.configureIcon(symbol: "plus", pointSize: 16, weight: .medium, tooltip: "New Space", size: 28) { [weak self] in
-			if let self {
-				self.presentSpaceEditor(editing: nil, relativeTo: self.addSpaceButton)
-			}
+		addSpaceButton.configureIcon(symbol: "plus", pointSize: 16, weight: .medium, tooltip: "New Space", size: 32) { [weak self] in
+			self?.presentNewSpace()
+		}
+		addSpaceButton.pressEffect = .scaleDown
+
+		spaceBar.onSelect = { [weak self] in self?.transitionToSpace($0) }
+		spaceBar.onWillBeginDrag = { [weak self] in
+			guard let self, !self.store.isPrivate, !self.isCreatingSpace else { return false }
+			self.dismissTransientUI()
+			return true
+		}
+		spaceBar.onReorder = { [weak self] spaceID, destination in
+			_ = self?.store.moveSpace(spaceID, to: destination)
+		}
+		spaceBar.onDragEnded = { [weak self] in
+			self?.host?.transientSidebarUIDidDismiss()
+		}
+		spaceBar.makeContextMenu = { [weak self] spaceID, button in
+			guard let self, !self.isCreatingSpace, let current = self.store.spaces[id: spaceID] else { return nil }
+			return self.makeSpaceMenu(for: current, iconAnchor: button, popoverAnchor: button, preferredEdge: .maxY)
 		}
 
 		spaceCarouselClipView.wantsLayer = true
 		spaceCarouselClipView.layer?.masksToBounds = true
+		newSpaceClipView.wantsLayer = true
+		newSpaceClipView.layer?.masksToBounds = true
+		newSpaceClipView.isHidden = true
 		bottomBarDivider.wantsLayer = true
 		bottomBarDivider.layer?.opacity = 0
-		view.addSubviews(toolbarStack, downloadsTray.anchorView, spaceBarStack, addSpaceButton, addressContainer, spaceCarouselClipView, bottomBarDivider, footerBackdrop, footerHost, agentPopover, downloadsTray)
+		spaceIconPicker.onActiveChanged = { [weak self] active in
+			guard let self else { return }
+			if !active {
+				self.activePage?.spaceHeaderRow.syncHover()
+				self.host?.transientSidebarUIDidDismiss()
+			}
+			self.activePage?.updateSpaceHeaderAppearance()
+		}
+		view.addSubviews(spaceIconPicker, sidebarToggleButton, navStack, downloadsTray.anchorView, spaceBar, addSpaceButton, addressContainer, spaceCarouselClipView, newSpaceClipView, bottomBarDivider, footerBackdrop, footerHost, agentPopover, downloadsTray)
 
-		toolbarStack.snp.makeConstraints {
+		sidebarToggleButton.snp.makeConstraints {
 			toolbarAligner.leadingConstraint = $0.leading.equalToSuperview().offset(toolbarAligner.lastLeading).constraint
-			$0.trailing.equalToSuperview().inset(6).priority(999)
 			toolbarAligner.topConstraint = $0.top.equalToSuperview().offset(toolbarAligner.lastTop).constraint
-			$0.height.equalTo(32)
+		}
+		navStack.snp.makeConstraints {
+			$0.trailing.equalToSuperview().inset(6).priority(999)
+			$0.centerY.equalTo(sidebarToggleButton)
 		}
 		addressContainer.snp.makeConstraints {
 			$0.leading.equalToSuperview().inset(8); $0.trailing.equalToSuperview().inset(8).priority(999)
-			$0.top.equalTo(toolbarStack.snp.bottom).offset(8)
+			$0.top.equalTo(sidebarToggleButton.snp.bottom).offset(8)
 		}
 		spaceCarouselClipView.snp.makeConstraints {
 			$0.leading.trailing.equalToSuperview()
 			$0.top.equalTo(addressContainer.snp.bottom).offset(4)
 			$0.bottom.equalTo(bottomBarDivider.snp.bottom)
 		}
+		newSpaceClipView.snp.makeConstraints {
+			$0.leading.trailing.equalToSuperview()
+			$0.top.equalTo(sidebarToggleButton.snp.bottom)
+			$0.bottom.equalTo(bottomBarDivider.snp.bottom)
+		}
 		bottomBarDivider.snp.makeConstraints {
 			$0.leading.trailing.equalToSuperview()
-			$0.top.equalTo(spaceBarStack.snp.top).offset(-11)
+			$0.top.equalTo(spaceBar.snp.top).offset(-9)
 			$0.height.equalTo(1)
 		}
 		footerBackdrop.snp.makeConstraints {
@@ -870,14 +1330,14 @@ final class SidebarViewController: NSViewController {
 			$0.leading.trailing.equalToSuperview().inset(8)
 			$0.bottom.equalTo(footerHost.snp.top).offset(-6)
 		}
-		downloadsTray.snp.makeConstraints { $0.leading.trailing.equalToSuperview(); $0.bottom.equalTo(spaceBarStack.snp.top) }
-		downloadsTray.anchorView.snp.makeConstraints { $0.leading.equalToSuperview().inset(10); $0.centerY.equalTo(spaceBarStack) }
-		spaceBarStack.snp.makeConstraints {
-			$0.centerX.equalToSuperview(); $0.bottom.equalToSuperview().inset(11); $0.height.equalTo(28)
+		downloadsTray.snp.makeConstraints { $0.leading.trailing.equalToSuperview(); $0.bottom.equalTo(spaceBar.snp.top) }
+		downloadsTray.anchorView.snp.makeConstraints { $0.leading.equalToSuperview().inset(10); $0.centerY.equalTo(spaceBar) }
+		spaceBar.snp.makeConstraints {
+			$0.centerX.equalToSuperview(); $0.bottom.equalToSuperview().inset(9); $0.height.equalTo(SpaceBarButton.size)
 			$0.leading.greaterThanOrEqualTo(downloadsTray.anchorView.snp.trailing).offset(6).priority(999)
 			$0.trailing.lessThanOrEqualTo(addSpaceButton.snp.leading).offset(-6).priority(999)
 		}
-		addSpaceButton.snp.makeConstraints { $0.trailing.equalToSuperview().inset(10).priority(999); $0.centerY.equalTo(spaceBarStack) }
+		addSpaceButton.snp.makeConstraints { $0.trailing.equalToSuperview().inset(10).priority(999); $0.centerY.equalTo(spaceBar) }
 	}
 
 	// MARK: - Context Menus & Popovers
@@ -993,7 +1453,7 @@ final class SidebarViewController: NSViewController {
 		let clamped = height > 0.5 ? height : 0
 		guard abs(clamped - footerRestingHeight) > 0.5 else { return }
 		footerRestingHeight = clamped
-		footerBackdrop.setVisible(hasFooterContent, animated: view.window?.isVisible == true)
+		footerBackdrop.setVisible(hasFooterContent && !isCreatingSpace, animated: view.window?.isVisible == true)
 		let inset = currentFooterScrollInset
 		activePage?.setBottomScrollInset(inset)
 		for page in cachedPages.values {
@@ -1006,19 +1466,10 @@ final class SidebarViewController: NSViewController {
 		if let page, page !== activePage {
 			return
 		}
-		let show = !hasFooterContent && (activePage?.hasBottomOverflow ?? false)
+		let show = !isCreatingSpace && !hasFooterContent && (activePage?.hasBottomOverflow ?? false)
 		guard show != isBottomBarDividerShown else { return }
 		isBottomBarDividerShown = show
-		let target: Float = show ? 1 : 0
-		guard let layer = bottomBarDivider.layer else { return }
-		if animated, view.window?.isVisible == true, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-			layer.animate("opacity", to: target, duration: 0.15, timing: .mosaicEaseOut, key: "bottomDivider")
-		} else {
-			CATransaction.withoutAnimation {
-				layer.removeAnimation(forKey: "bottomDivider")
-				layer.opacity = target
-			}
-		}
+		bottomBarDivider.layer?.setAnimated("opacity", to: show ? 1 : 0, duration: 0.15, animated: animated && view.canAnimateMotion, key: "bottomDivider")
 	}
 
 	private func toggleAgentPopover() {
@@ -1085,18 +1536,62 @@ final class SidebarViewController: NSViewController {
 		return menu
 	}
 
-	private func showHistoryMenu(isBack: Bool) {
-		guard let menu = makeHistoryMenu(isBack: isBack) else { return }
-		let button = isBack ? backButton : forwardButton
-		menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 6), in: button)
+	func makeToolbarOverflowMenu() -> NSMenu {
+		let menu = NSMenu()
+		let isLoading = (host?.activeTargetWebView ?? toolbarWebView)?.isLoading == true
+		menu.addItem(MainAction.toggleSidebar.makeMenuItem("Hide Sidebar", key: "s", symbol: "sidebar.left", target: host))
+		menu.addItem(isLoading
+			? PageAction.stopLoading.makeMenuItem("Stop", key: ".", symbol: "xmark", target: host)
+			: PageAction.reload.makeMenuItem("Reload", key: "r", symbol: "arrow.clockwise", target: host))
+		return menu
 	}
 
-	func showSpaceMenu(relativeTo button: NSView, headerRow: ClickableView) {
-		guard let space = store.activeSpace else { return }
+	private func popUpSidebarMenu(_ menu: NSMenu, below anchor: NSView, gap: CGFloat = 6, onDismiss: (() -> Void)? = nil) {
+		isMenuOpen = true
+		menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.height + gap), in: anchor)
+		isMenuOpen = false
+		(anchor as? HoverIconButton)?.syncHover()
+		onDismiss?()
+		setSidebarHovered(rootHoverView.isMouseInside, animated: true)
+		host?.transientSidebarUIDidDismiss()
+	}
+
+	private func showHistoryMenu(isBack: Bool) {
+		guard let menu = makeHistoryMenu(isBack: isBack) else { return }
+		popUpSidebarMenu(menu, below: isBack ? backButton : forwardButton)
+	}
+
+	func makeSpaceMenu(
+		for space: Space,
+		iconAnchor: NSView? = nil,
+		popoverAnchor: NSView? = nil,
+		preferredEdge: NSRectEdge = .minY
+	) -> NSMenu {
 		let menu = NSMenu()
-		menu.addAction("Edit Space…") { [weak self] in self?.presentSpaceEditor(editing: space) }
-		menu.addAction("New Folder…") { [weak self] in self?.promptNewFolder() }
-		menu.addAction("New Space…") { [weak self, weak headerRow] in self?.presentSpaceEditor(editing: nil, relativeTo: headerRow) }
+		menu.addAction("Change Space Icon…") { [weak self, weak iconAnchor] in
+			self?.presentSpaceIconPicker(for: space.id, relativeTo: iconAnchor)
+		}
+		menu.addAction("Rename Space…") { [weak self] in
+			guard let self else { return }
+			if space.id != self.store.activeSpaceID {
+				self.store.selectSpace(space.id)
+			}
+			if let current = self.store.spaces[id: space.id] {
+				self.ensureActivePage(for: current).beginRenamingSpace()
+			}
+		}
+		menu.addAction("Edit Theme Color…") { [weak self, weak popoverAnchor] in
+			self?.presentSpaceThemePicker(for: space, relativeTo: popoverAnchor, preferredEdge: preferredEdge)
+		}
+		let profileItem = NSMenuItem(title: "Set Profile", action: nil, keyEquivalent: "")
+		profileItem.submenu = NSMenu.makeProfileMenu(profiles: store.profiles.elements, selectedID: space.profileID) { [weak self] profileID in
+			guard let self, let current = self.store.spaces[id: space.id], current.profileID != profileID else { return }
+			let affected = self.store.tabs.elements.filter { $0.spaceID == space.id }.map(\.id)
+			self.store.guardUnload(of: affected) { _ in self.store.updateSpace(space.id, profileID: profileID) }
+		}
+		menu.addItem(profileItem)
+		menu.addItem(.separator())
+		menu.addAction("New Folder") { [weak self] in self?.promptNewFolder(in: space.id) }
 		if store.spaces.count > 1 {
 			menu.addItem(.separator())
 			menu.addAction("Delete Space") { [weak self] in
@@ -1105,8 +1600,12 @@ final class SidebarViewController: NSViewController {
 				self.store.guardUnload(of: tabIDs) { _ in self.store.deleteSpace(space.id) }
 			}
 		}
-		menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
-		headerRow.syncHover()
+		return menu
+	}
+
+	func showSpaceMenu(relativeTo button: NSView, headerRow: ClickableView) {
+		guard let space = store.activeSpace else { return }
+		popUpSidebarMenu(makeSpaceMenu(for: space), below: button, gap: 4) { headerRow.syncHover() }
 	}
 }
 
@@ -1117,6 +1616,7 @@ extension SidebarViewController: NSPopoverDelegate {
 		if active.kind == .siteControls || active.kind == .translation {
 			addressContainer.syncHover(); updateAddressOverlay()
 		}
+		setSidebarHovered(rootHoverView.isMouseInside, animated: true)
 		host?.transientSidebarUIDidDismiss()
 	}
 }

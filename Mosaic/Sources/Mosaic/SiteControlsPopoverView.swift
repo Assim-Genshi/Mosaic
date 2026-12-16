@@ -1,25 +1,6 @@
 import AppKit
 import SwiftUI
 
-struct HoverFillModifier<S: Shape>: ViewModifier {
-	let shape: S
-	let base: Double
-	let hover: Double
-	@State private var isHovered = false
-
-	func body(content: Content) -> some View {
-		content
-			.background(shape.fill(Color.primary.opacity(isHovered ? hover : base)))
-			.onHover { isHovered = $0 }
-	}
-}
-
-extension View {
-	func hoverFill<S: Shape>(in shape: S, base: Double = 0, hover: Double) -> some View {
-		modifier(HoverFillModifier(shape: shape, base: base, hover: hover))
-	}
-}
-
 struct ExtensionsGridSection: View {
 	let extensionManager: ExtensionManager
 	let profileID: UUID

@@ -278,7 +278,7 @@ extension LiveSuite {
 			let popup = try PopupWindowController(
 				profileID: profileID, isPrivate: true, initialURL: #require(URL(string: "https://draft.example.com/edit")),
 				configuration: runtime.makeConfiguration(profileID: profileID, isPrivate: true),
-				features: WKWindowFeatures(), palette: .defaultGraphite, parentWindow: nil, runtime: runtime
+				features: WKWindowFeatures(), palette: .default, parentWindow: nil, runtime: runtime
 			)
 			let window = try #require(popup.window)
 			hideTestWindow(window)

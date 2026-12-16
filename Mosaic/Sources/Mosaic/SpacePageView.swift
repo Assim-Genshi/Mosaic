@@ -57,7 +57,7 @@ final class FullWidthOutlineView: NSOutlineView {
 }
 
 @MainActor
-final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate {
+final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegate, NSTextFieldDelegate {
 	let store: BrowserStore
 	weak var sidebar: SidebarViewController?
 	private(set) var spaceID: UUID
@@ -71,29 +71,37 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 	}
 
 	private var contentTopConstraint: Constraint?
-	private let spaceHeaderEmoji = NSTextField(labelWithString: "")
-	private let spaceHeaderBadge = NSView()
+	let spaceHeaderEmoji = NSTextField(labelWithString: "")
+	let spaceHeaderBadge = NSView()
 	private let spaceHeaderPrivateIcon = NSImageView()
-	private let spaceHeaderChevronLayer = CALayer()
-	private let spaceHeaderLabel = NSTextField(labelWithString: "")
-	private let spaceMenuButton = HoverIconButton(cornerRadius: 6)
+	let spaceHeaderChevronLayer = CALayer()
+	let spaceHeaderLabel = NSTextField(labelWithString: "")
+	let spaceMenuButton = HoverIconButton(cornerRadius: 6)
+	let spaceDoneButton = ClickableView()
+	private let spaceDoneLabel = NSTextField(labelWithString: "Done")
+	private let spaceHeaderTrailingStack = NSStackView.make(.horizontal, spacing: 0)
+	private(set) var isRenamingSpace = false
 	private let scrollView = SidebarScrollView()
 	let outlineView = FullWidthOutlineView()
 
 	enum SelectionOverride: Equatable { case live, frozen(UUID?) }
 
-	private enum ToggleTransition {
+	enum OutlineTransition: Equatable {
 		case pinnedSection(collapsing: Bool)
 		case folder(collapsing: Bool)
+		case clearToday
+		case restoreTabs
 
 		var isCollapsing: Bool {
 			switch self {
 				case let .pinnedSection(c), let .folder(c): c
+				case .clearToday: true
+				case .restoreTabs: false
 			}
 		}
 	}
 
-	private struct OutlineStructure: Equatable {
+	struct OutlineStructure: Equatable {
 		let spaceID: UUID
 		let isPinnedExpanded: Bool
 		let rootKinds: [SidebarNode.Kind]
@@ -106,14 +114,15 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 	private var nodeCache: [SidebarNode.Kind: SidebarNode] = [:]
 	private var lastOutlineStructure: OutlineStructure?
 	private var hasTodayTabs = false
-	private(set) var palette: SpacePalette = .defaultGraphite
+	private var hasPinnedAbove = false
+	private(set) var palette: SpacePalette = .default
 	private var isReloadingOutline = false
 	private(set) var isDraggingTab = false
 	private var selectionOverride: SelectionOverride = .live
 	private var renderedActiveTabID: UUID?
-	private var renderedTintHex = ""
-	private var animationGeneration = 0
-	private var activeAnimationCleanup: (() -> Void)?
+	private var renderedTheme: SpaceTheme?
+	private let outlineAnimation = LayerAnimationSession()
+	var pendingOutlineTransition: OutlineTransition?
 	var isDirty = false
 
 	private(set) var hasBottomOverflow = false
@@ -192,15 +201,17 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 	}
 
 	func refreshIfNeeded(for space: Space) {
-		let needsRefresh = isDirty || spaceID != space.id || renderedTintHex != space.tintHex
-			|| renderedActiveTabID != effectiveActiveTabID || spaceHeaderLabel.stringValue != space.name
+		let needsRefresh = isDirty || spaceID != space.id || renderedTheme != space.theme
+			|| renderedActiveTabID != effectiveActiveTabID || (!isRenamingSpace && spaceHeaderLabel.stringValue != space.name)
 		if needsRefresh {
 			applySpace(space)
 		}
 	}
 
 	func beginTransition(activeTabID: UUID?) {
-		clearActiveAnimation()
+		endSpaceRename(commit: true)
+		sidebar?.endPickingSpaceIcon()
+		outlineAnimation.finishPending()
 		selectionOverride = .frozen(activeTabID)
 	}
 
@@ -220,26 +231,48 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 	}
 
 	func animateSlide(from: CGFloat, to: CGFloat, splitFavorites: (from: CGFloat, to: CGFloat)? = nil, initialVelocity: CGFloat) {
-		func spring(_ target: CALayer?, keyPath: String = "sublayerTransform.translation.x", from: CGFloat, to: CGFloat) {
-			target?.animateSpring(keyPath, from: from, to: to, stiffness: 620, damping: 49, initialVelocity: initialVelocity, maxDuration: 0.22, key: "spaceSlide")
-		}
 		if let fav = splitFavorites {
-			spring(contentContainer.layer, from: from, to: to)
+			contentContainer.layer?.animateSpaceSlide(from: from, to: to, initialVelocity: initialVelocity)
 			if abs(fav.to - fav.from) > 0.5 {
-				spring(favoritesGrid.layer, keyPath: "transform.translation.x", from: fav.from, to: fav.to)
+				favoritesGrid.layer?.animateSpaceSlide(from: fav.from, to: fav.to, keyPath: "transform.translation.x", initialVelocity: initialVelocity)
 			} else {
 				CATransaction.withoutAnimation { favoritesGrid.layer?.transform = CATransform3DMakeTranslation(fav.to, 0, 0) }
 			}
 		} else {
-			spring(layer, from: from, to: to)
+			layer?.animateSpaceSlide(from: from, to: to, initialVelocity: initialVelocity)
+		}
+	}
+
+	func animateFlipIn(from sourceRowRect: NSRect, in coordinateView: NSView, hadCustomEmoji: Bool) {
+		let targetRect = coordinateView.convert(spaceHeaderRow.bounds, from: spaceHeaderRow)
+		let dx = sourceRowRect.minX - targetRect.minX
+		let dy = sourceRowRect.minY - targetRect.minY
+		spaceHeaderRow.layer?.animateSpring("transform.translation.x", from: dx, to: CGFloat(0), stiffness: 340, damping: 32, maxDuration: 0.36, key: "flipX")
+		spaceHeaderRow.layer?.animateSpring("transform.translation.y", from: dy, to: CGFloat(0), stiffness: 340, damping: 32, maxDuration: 0.36, key: "flipY")
+		spaceHeaderRow.layer?.animate("backgroundColor", from: palette.pillFill.cgColor, to: NSColor.clear.cgColor, duration: 0.18, timing: .mosaicEaseOut, key: "flipFill")
+		if !hadCustomEmoji {
+			spaceHeaderEmoji.wantsLayer = true
+			spaceHeaderEmoji.layer?.animate("opacity", from: Float(0), to: Float(1), duration: 0.18, timing: .mosaicEaseOut, key: "flipEmoji")
+		}
+		for body in [favoritesGrid, scrollView] as [NSView] {
+			body.wantsLayer = true
+			body.layer?.animate("opacity", from: Float(0), to: Float(1), duration: 0.22, delay: 0.08, timing: .mosaicEaseOut, key: "flipBody")
 		}
 	}
 
 	func endTransition(refresh: Bool) {
-		for layer in [layer, contentContainer.layer, favoritesGrid.layer].compactMap(\.self) {
-			layer.removeAnimation(forKey: "spaceSlide")
+		for layer in [layer, contentContainer.layer, favoritesGrid.layer, spaceHeaderRow.layer].compactMap(\.self) {
+			for key in ["spaceSlide", "flipX", "flipY", "flipFill"] {
+				layer.removeAnimation(forKey: key)
+			}
 			layer.transform = CATransform3DIdentity
 			layer.sublayerTransform = CATransform3DIdentity
+		}
+		spaceHeaderEmoji.layer?.removeAnimation(forKey: "flipEmoji")
+		spaceHeaderEmoji.layer?.opacity = 1
+		for body in [favoritesGrid, scrollView] as [NSView] {
+			body.layer?.removeAnimation(forKey: "flipBody")
+			body.layer?.opacity = 1
 		}
 		guard isTransitioning else { return }
 		selectionOverride = .live
@@ -247,36 +280,111 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		favoritesGrid.alphaValue = 1
 		if refresh, let space = store.spaces[id: spaceID] {
 			refreshIfNeeded(for: space)
+			setSidebarHovered(sidebar?.isSidebarHovered ?? false, animated: false)
 		}
+	}
+
+	func setSidebarHovered(_ hovered: Bool, animated: Bool) {
+		guard let dividerNode = nodeCache[.divider] else { return }
+		let row = outlineView.row(forItem: dividerNode)
+		guard row >= 0,
+		      let cell = outlineView.view(atColumn: 0, row: row, makeIfNecessary: false) as? SidebarDividerCellView else { return }
+		cell.setClearVisible(!isTransitioning && hovered, animated: animated)
+	}
+
+	// MARK: - Inline Space Rename
+
+	func beginRenamingSpace() {
+		guard !store.isPrivate, !isRenamingSpace, !isTransitioning,
+		      let space = store.spaces[id: spaceID] else { return }
+		sidebar?.dismissTransientUI()
+		isRenamingSpace = true
+		spaceHeaderLabel.stringValue = space.name
+		spaceHeaderLabel.isEditable = true
+		spaceHeaderLabel.isSelectable = true
+		spaceHeaderLabel.cell?.isScrollable = true
+		spaceHeaderLabel.lineBreakMode = .byClipping
+		updateSpaceHeaderAppearance()
+		spaceDoneButton.syncHover()
+		spaceHeaderRow.layoutSubtreeIfNeeded()
+		window?.makeFirstResponder(spaceHeaderLabel)
+		(spaceHeaderLabel.currentEditor() as? NSTextView)?.selectAll(nil)
+	}
+
+	func endSpaceRename(commit: Bool) {
+		guard isRenamingSpace else { return }
+		let editedText = spaceHeaderLabel.currentEditor()?.string ?? spaceHeaderLabel.stringValue
+		isRenamingSpace = false
+		if let window, let editor = spaceHeaderLabel.currentEditor(), window.firstResponder === editor {
+			window.makeFirstResponder(nil)
+		}
+		spaceHeaderLabel.isEditable = false
+		spaceHeaderLabel.isSelectable = false
+		spaceHeaderLabel.cell?.isScrollable = false
+		spaceHeaderLabel.lineBreakMode = .byTruncatingTail
+		if commit, let trimmed = editedText.nonEmptyTrimmed, store.spaces[id: spaceID]?.name != trimmed {
+			store.updateSpace(spaceID, name: trimmed)
+		}
+		if let space = store.spaces[id: spaceID] {
+			spaceHeaderLabel.stringValue = space.name
+		}
+		spaceHeaderRow.syncHover()
+		updateSpaceHeaderAppearance()
+		sidebar?.host?.transientSidebarUIDidDismiss()
+	}
+
+	private func updateSpaceDoneButtonColor() {
+		spaceDoneLabel.textColor = if spaceDoneButton.isPressed {
+			palette.primaryText.withAlphaComponent(0.78)
+		} else if spaceDoneButton.isHovered {
+			palette.primaryText
+		} else {
+			palette.primaryText.withAlphaComponent(0.62)
+		}
+	}
+
+	func controlTextDidEndEditing(_: Notification) {
+		endSpaceRename(commit: true)
+	}
+
+	func control(_: NSControl, textView _: NSTextView, doCommandBy selector: Selector) -> Bool {
+		guard isRenamingSpace else { return false }
+		if selector == #selector(NSResponder.insertNewline(_:)) {
+			endSpaceRename(commit: true)
+			return true
+		}
+		if selector == #selector(NSResponder.cancelOperation(_:)) {
+			endSpaceRename(commit: false)
+			return true
+		}
+		return false
 	}
 
 	// MARK: - Updates & Scrolling
 
 	func updateSpaceHeaderAppearance(animated: Bool = false) {
 		guard !store.isPrivate, let space = store.spaces[id: spaceID] else { return }
-		let hovered = !isTransitioning && spaceHeaderRow.isHovered
-		spaceHeaderEmoji.stringValue = space.iconName
-		spaceHeaderEmoji.isHidden = hovered
+		let hovered = !isTransitioning && !isRenamingSpace && sidebar?.isPickingSpaceIcon != true && spaceHeaderRow.isHovered
 		let collapsed = !space.isPinnedExpanded
-		let targetAngle: CGFloat = collapsed ? 0 : (spaceHeaderChevronLayer.isGeometryFlipped ? 1 : -1) * (.pi / 2)
-		if animated, hovered, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-			spaceHeaderChevronLayer.animate("transform.rotation.z", to: targetAngle, duration: 0.16, timing: .mosaicEaseOut, key: "chevronRotation")
-		} else {
-			CATransaction.withoutAnimation {
-				spaceHeaderChevronLayer.removeAnimation(forKey: "chevronRotation")
-				spaceHeaderChevronLayer.setValue(targetAngle, forKeyPath: "transform.rotation.z")
-			}
-		}
-		CATransaction.withoutAnimation { spaceHeaderChevronLayer.isHidden = !hovered }
+		let showChevron = collapsed || hovered
+		let wasShowingChevron = !spaceHeaderChevronLayer.isHidden
+		spaceHeaderEmoji.stringValue = space.iconName
+		spaceHeaderEmoji.isHidden = showChevron
+		let targetAngle: CGFloat = collapsed ? 0 : spaceHeaderChevronLayer.verticalDirection * (.pi / 2)
+		spaceHeaderChevronLayer.setAnimated("transform.rotation.z", to: targetAngle, duration: 0.16, animated: animated && wasShowingChevron && showChevron && canAnimateMotion, key: "chevronRotation")
+		CATransaction.withoutAnimation { spaceHeaderChevronLayer.isHidden = !showChevron }
 		spaceHeaderRow.layer?.backgroundColor = (hovered ? palette.hoverFill : .clear).cgColor
 		spaceMenuButton.isHidden = !hovered
+		spaceDoneButton.isHidden = !isRenamingSpace
+		updateSpaceDoneButtonColor()
 	}
 
 	private func resolveSpace(_ space: Space?) -> Space? {
 		guard let space = space ?? store.spaces[id: spaceID] else { return nil }
-		if renderedTintHex != space.tintHex {
-			renderedTintHex = space.tintHex
-			palette = space.palette
+		let theme = space.theme
+		if renderedTheme != theme {
+			renderedTheme = theme
+			palette = SpacePalette(theme: theme)
 		}
 		return space
 	}
@@ -289,7 +397,9 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		} else {
 			spaceHeaderChevronLayer.setSymbol("chevron.right", pointSize: 12, weight: .semibold, color: primary.withAlphaComponent(0.85), scale: window?.backingScaleFactor ?? 2)
 		}
-		spaceHeaderLabel.stringValue = space.name
+		if !isRenamingSpace {
+			spaceHeaderLabel.stringValue = space.name
+		}
 		spaceHeaderLabel.textColor = primary.withAlphaComponent(0.76)
 		spaceMenuButton.contentTintColor = primary.withAlphaComponent(0.75)
 		spaceMenuButton.hoverFill = palette.hoverFill
@@ -316,7 +426,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		contentTopConstraint?.update(offset: contentTopOffset)
 	}
 
-	func reloadOutline(for space: Space? = nil, animated: Bool = true) {
+	func reloadOutline(for space: Space? = nil, animated: Bool = true, transition requestedTransition: OutlineTransition? = nil) {
 		guard let space = resolveSpace(space) else { return }
 		renderedActiveTabID = effectiveActiveTabID
 		let activeAncestors: Set<UUID> = effectiveActiveTabID.flatMap { store.tabs[id: $0] }
@@ -326,20 +436,25 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		isReloadingOutline = true
 		defer { isReloadingOutline = false }
 
+		let pending = requestedTransition ?? pendingOutlineTransition
+		pendingOutlineTransition = nil
+
 		if oldStructure != structure {
 			lastOutlineStructure = structure
-			clearActiveAnimation()
-			let canAnimate = animated && !isTransitioning && window?.isVisible == true && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-			let transition = canAnimate ? detectTransition(from: oldStructure, to: structure) : nil
+			outlineAnimation.finishPending()
+			let canAnimate = animated && !isTransitioning && canAnimateMotion
+			let transition = canAnimate ? Self.detectTransition(from: oldStructure, to: structure, pending: pending) : nil
 
-			var oldRects: [SidebarNode.Kind: NSRect] = [:]
+			let oldVisibleRect = outlineView.visibleRect
+			var oldRows: [(row: Int, kind: SidebarNode.Kind, rect: NSRect)] = []
 			var oldIcons: [SidebarNode.Kind: (view: NSImageView, frame: NSRect)] = [:]
 			if let transition {
 				for row in 0..<outlineView.numberOfRows {
 					guard let node = outlineView.item(atRow: row) as? SidebarNode else { continue }
-					oldRects[node.kind] = outlineView.rect(ofRow: row)
+					oldRows.append((row, node.kind, outlineView.rect(ofRow: row)))
 					if transition.isCollapsing,
-					   let icon = (outlineView.view(atColumn: 0, row: row, makeIfNecessary: false) as? HoverTableCellView)?.collapseIconView {
+					   let icon = (outlineView.view(atColumn: 0, row: row, makeIfNecessary: false) as? HoverTableCellView)?.collapseIconView
+					{
 						oldIcons[node.kind] = (icon, icon.convert(icon.bounds, to: outlineView))
 					}
 				}
@@ -348,8 +463,10 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 			outlineView.reloadData()
 			syncExpansion(in: rootNodes)
 			if let transition {
-				outlineView.layoutSubtreeIfNeeded()
-				animateToggle(transition, oldRects: oldRects, oldIcons: oldIcons)
+				outlineView.tile()
+				scrollView.layoutSubtreeIfNeeded()
+				let scrollDelta = outlineView.visibleRect.minY - oldVisibleRect.minY
+				animateToggle(transition, oldRows: oldRows, oldIcons: oldIcons, oldVisibleRect: oldVisibleRect, scrollDelta: scrollDelta)
 			}
 		} else {
 			refreshVisibleCells()
@@ -365,13 +482,6 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		syncBottomOverflow()
 	}
 
-	private func clearActiveAnimation() {
-		animationGeneration &+= 1
-		let cleanup = activeAnimationCleanup
-		activeAnimationCleanup = nil
-		cleanup?()
-	}
-
 	private func syncExpansion(in nodes: [SidebarNode]) {
 		for node in nodes {
 			guard case let .folder(id) = node.kind else { continue }
@@ -384,8 +494,23 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		}
 	}
 
-	private func detectTransition(from old: OutlineStructure?, to new: OutlineStructure) -> ToggleTransition? {
+	static func detectTransition(from old: OutlineStructure?, to new: OutlineStructure, pending: OutlineTransition? = nil) -> OutlineTransition? {
 		guard let old, old.spaceID == new.spaceID else { return nil }
+		if pending == .clearToday, let oldNewTabIdx = old.rootKinds.firstIndex(of: .newTabButton) {
+			let oldToday = Set(old.rootKinds.dropFirst(oldNewTabIdx + 1))
+			let newToday: Set<SidebarNode.Kind> = new.rootKinds.firstIndex(of: .newTabButton)
+				.map { Set(new.rootKinds.dropFirst($0 + 1)) } ?? []
+			if !oldToday.subtracting(newToday).isEmpty {
+				return .clearToday
+			}
+		}
+		if pending == .restoreTabs {
+			let oldKinds = Set(old.rootKinds).union(old.childKinds.values.joined())
+			let newKinds = Set(new.rootKinds).union(new.childKinds.values.joined())
+			if newKinds.subtracting(oldKinds).contains(where: { if case .tab = $0 { true } else { false } }) {
+				return .restoreTabs
+			}
+		}
 		if old.isPinnedExpanded != new.isPinnedExpanded {
 			let isToday: (SidebarNode.Kind) -> Bool = { $0 == .divider || $0 == .newTabButton }
 			let tail: ([SidebarNode.Kind]) -> [SidebarNode.Kind] = { kinds in
@@ -400,130 +525,155 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		return .folder(collapsing: toggled[0])
 	}
 
-	private func animateToggle(
-		_ transition: ToggleTransition,
-		oldRects: [SidebarNode.Kind: NSRect],
-		oldIcons: [SidebarNode.Kind: (view: NSImageView, frame: NSRect)]
-	) {
-		let timing = CAMediaTimingFunction(name: .default)
-		let (duration, isCollapsing, isPinned): (CFTimeInterval, Bool, Bool) = switch transition {
-			case let .pinnedSection(c): (0.125, c, true)
-			case let .folder(c): (0.24, c, false)
-		}
+	private static func drawerDuration(forHeight height: CGFloat, base: CFTimeInterval = 0.125) -> CFTimeInterval {
+		min(0.18, max(base, Double(height) / 740))
+	}
 
-		let newRows: [(row: Int, kind: SidebarNode.Kind, rect: NSRect)] = (0..<outlineView.numberOfRows).compactMap { row in
+	private func animateToggle(
+		_ transition: OutlineTransition,
+		oldRows: [(row: Int, kind: SidebarNode.Kind, rect: NSRect)],
+		oldIcons: [SidebarNode.Kind: (view: NSImageView, frame: NSRect)],
+		oldVisibleRect: NSRect,
+		scrollDelta: CGFloat
+	) {
+		typealias RowEntry = (row: Int, kind: SidebarNode.Kind, rect: NSRect)
+
+		let oldRects = Dictionary(oldRows.map { ($0.kind, $0.rect) }, uniquingKeysWith: { first, _ in first })
+		let newRows: [RowEntry] = (0..<outlineView.numberOfRows).compactMap { row in
 			(outlineView.item(atRow: row) as? SidebarNode).map { (row, $0.kind, outlineView.rect(ofRow: row)) }
 		}
-		let newKinds = Set(newRows.map(\.kind))
-		let removedRects = oldRects.filter { !newKinds.contains($0.key) }
+		let newRects = Dictionary(newRows.map { ($0.kind, $0.rect) }, uniquingKeysWith: { first, _ in first })
+		let removedRows = oldRows.filter { newRects[$0.kind] == nil }
 		let insertedRows = newRows.filter { oldRects[$0.kind] == nil }
-		guard !removedRects.isEmpty || !insertedRows.isEmpty else { return }
+		guard !removedRows.isEmpty || !insertedRows.isEmpty else { return }
+
+		func contiguousRuns(in entries: [RowEntry]) -> [ArraySlice<RowEntry>] {
+			var runs: [ArraySlice<RowEntry>] = []
+			var start = entries.startIndex
+			for i in entries.indices where i + 1 == entries.endIndex || entries[i + 1].row != entries[i].row + 1 {
+				runs.append(entries[start...i])
+				start = i + 1
+			}
+			return runs
+		}
+		func anchorShift(before entry: RowEntry, in rows: [RowEntry], lookup: [SidebarNode.Kind: NSRect], sourceIsOld: Bool) -> CGFloat {
+			guard entry.row > 0,
+			      let prev = rows.first(where: { $0.row == entry.row - 1 }),
+			      let counterpart = lookup[prev.kind] else { return 0 }
+			return sourceIsOld ? (prev.rect.minY - counterpart.minY) : (counterpart.minY - prev.rect.minY)
+		}
 
 		let visibleRect = outlineView.visibleRect
+		let timing = CAMediaTimingFunction(name: .default)
+		let (duration, isCollapsing, fadesInPlace): (CFTimeInterval, Bool, Bool) = switch transition {
+			case let .pinnedSection(c): (0.125, c, true)
+			case let .folder(c): (0.24, c, false)
+			case .clearToday: (0.125, true, true)
+			case .restoreTabs:
+				(Self.drawerDuration(forHeight: insertedRows.filter { $0.kind != .divider && $0.rect.intersects(visibleRect) }.reduce(0) { $0 + $1.rect.height }), false, false)
+		}
+		let width = outlineView.bounds.width
 		var animatedLayers: [CALayer] = []
-		var collapseOverlay: NSView?
+		var collapseOverlays: [NSView] = []
 		func rowLayer(at row: Int) -> CALayer? {
 			guard let rv = outlineView.rowView(atRow: row, makeIfNecessary: true) else { return nil }
 			rv.wantsLayer = true
 			return rv.layer
 		}
 
-		animationGeneration &+= 1
-		let gen = animationGeneration
-		CATransaction.animate({
-			// 1. Surviving rows glide from oldY → newY.
+		outlineAnimation.run({
+			// 1. Surviving rows glide from old screen Y → new screen Y.
 			for entry in newRows {
-				guard let oldRect = oldRects[entry.kind], abs(oldRect.minY - entry.rect.minY) > 0.5,
-				      entry.rect.intersects(visibleRect) || oldRect.intersects(visibleRect),
+				guard let oldRect = oldRects[entry.kind] else { continue }
+				let deltaY = (oldRect.minY - entry.rect.minY) + scrollDelta
+				guard abs(deltaY) > 0.5,
+				      entry.rect.intersects(visibleRect) || oldRect.intersects(oldVisibleRect),
 				      let layer = rowLayer(at: entry.row) else { continue }
-				layer.animate("transform.translation.y", from: oldRect.minY - entry.rect.minY, to: CGFloat(0), duration: duration, timing: timing, key: "outlineSlide")
+				layer.animate("transform.translation.y", from: deltaY, to: CGFloat(0), duration: duration, timing: timing, key: "outlineSlide")
 				animatedLayers.append(layer)
 			}
 
-			// 2. Inserted rows: pinned section fades in place; folders pull down from a top-clipped drawer.
-			if !insertedRows.isEmpty {
-				let originY = insertedRows[0].rect.minY
-				let width = outlineView.bounds.width
-				var runHeight: [Int: CGFloat] = [:]
-				if !isPinned {
-					var cumulative: CGFloat = 0, runStart = 0
-					for i in insertedRows.indices {
-						cumulative += insertedRows[i].rect.height
-						if i + 1 == insertedRows.count || insertedRows[i + 1].row != insertedRows[i].row + 1 {
-							for j in runStart...i { runHeight[insertedRows[j].row] = cumulative }
-							runStart = i + 1
-						}
-					}
-				}
-				for entry in insertedRows where entry.rect.intersects(visibleRect) {
+			// 2. Inserted rows: pinned/clear fade in place; folders & restored tabs pull down from top-clipped drawers.
+			let visibleInserted = insertedRows.filter { $0.rect.intersects(visibleRect) }
+			for run in contiguousRuns(in: visibleInserted) {
+				let originY = run[run.startIndex].rect.minY
+				let runHeight = run.reduce(CGFloat(0)) { $0 + $1.rect.height }
+				let clipShift = fadesInPlace ? 0 : anchorShift(before: run[run.startIndex], in: newRows, lookup: oldRects, sourceIsOld: false)
+				for entry in run {
 					guard let layer = rowLayer(at: entry.row) else { continue }
-					if isPinned {
+					if fadesInPlace {
 						layer.animate("opacity", from: Float(0), to: Float(1), duration: duration, timing: timing, key: "outlineFade")
 					} else {
-						let travelH = runHeight[entry.row] ?? entry.rect.height
 						let localY = entry.rect.minY - originY
-						layer.animate("transform.translation.y", from: -travelH, to: CGFloat(0), duration: duration, timing: timing, key: "outlineSlide")
+						layer.animate("transform.translation.y", from: -runHeight + clipShift + scrollDelta, to: CGFloat(0), duration: duration, timing: timing, key: "outlineSlide")
+						if transition == .restoreTabs {
+							layer.animate("opacity", from: Float(0), to: Float(1), duration: duration, timing: timing, key: "outlineFade")
+						}
 						let mask = CALayer()
 						mask.backgroundColor = NSColor.white.cgColor
 						mask.anchorPoint = .zero
-						mask.bounds = CGRect(x: 0, y: 0, width: width + 32, height: entry.rect.height + travelH)
+						mask.bounds = CGRect(x: 0, y: 0, width: width + 32, height: entry.rect.height + runHeight)
 						mask.position = CGPoint(x: -16, y: -localY)
 						layer.mask = mask
-						mask.animate("position.y", from: travelH - localY, to: -localY, duration: duration, timing: timing, key: "outlineMask")
+						mask.animate("position.y", from: runHeight - localY, to: -localY, duration: duration, timing: timing, key: "outlineMask")
 					}
 					animatedLayers.append(layer)
 				}
 			}
 
-			// 3. Collapsing rows: titles vanish immediately; cloned icons slide straight upward into originY.
-			if isCollapsing, let originY = removedRects.values.map(\.minY).min(), let maxY = removedRects.values.map(\.maxY).max() {
-				let clipH = maxY - originY
-				let width = outlineView.bounds.width
-				let clipView = FlippedView(frame: CGRect(x: 0, y: originY, width: width, height: clipH))
-				clipView.wantsLayer = true
-				clipView.layer?.masksToBounds = true
-				clipView.layer?.zPosition = -1
+			// 3. Collapsing rows: titles vanish immediately; each contiguous removed run slides straight upward.
+			if isCollapsing {
+				for run in contiguousRuns(in: removedRows.filter { oldIcons[$0.kind] != nil }) {
+					let originY = run[run.startIndex].rect.minY
+					let clipH = run[run.endIndex - 1].rect.maxY - originY
+					guard clipH > 0.5 else { continue }
+					let shift = anchorShift(before: run[run.startIndex], in: oldRows, lookup: newRects, sourceIsOld: true)
+					let clipView = FlippedView(frame: CGRect(x: 0, y: originY - shift, width: width, height: clipH))
+					clipView.wantsLayer = true
+					clipView.layer?.masksToBounds = true
+					clipView.layer?.zPosition = -1
 
-				let iconStack = FlippedView(frame: CGRect(x: 0, y: -clipH, width: width, height: clipH))
-				iconStack.wantsLayer = true
-				for kind in removedRects.keys {
-					guard let (src, frame) = oldIcons[kind] else { continue }
-					let copy = NSImageView(frame: frame.offsetBy(dx: 0, dy: -originY))
-					copy.wantsLayer = true
-					copy.image = src.image
-					copy.symbolConfiguration = src.symbolConfiguration
-					copy.contentTintColor = src.contentTintColor
-					copy.imageScaling = src.imageScaling
-					if let r = src.layer?.cornerRadius, r > 0 {
-						copy.styleRounded(radius: r, clips: src.layer?.masksToBounds ?? true)
+					let drawer = FlippedView(frame: CGRect(x: 0, y: -clipH, width: width, height: clipH))
+					drawer.wantsLayer = true
+					for entry in run {
+						guard let (src, frame) = oldIcons[entry.kind] else { continue }
+						let copy = NSImageView(frame: frame.offsetBy(dx: 0, dy: -originY))
+						copy.wantsLayer = true
+						copy.image = src.image
+						copy.symbolConfiguration = src.symbolConfiguration
+						copy.contentTintColor = src.contentTintColor
+						copy.imageAlignment = src.imageAlignment
+						copy.imageScaling = src.imageScaling
+						if let r = src.layer?.cornerRadius, r > 0 {
+							copy.styleRounded(radius: r, clips: src.layer?.masksToBounds ?? true)
+						}
+						drawer.addSubview(copy)
 					}
-					iconStack.addSubview(copy)
-				}
-				clipView.addSubview(iconStack)
-				outlineView.addSubview(clipView)
-				collapseOverlay = clipView
+					clipView.addSubview(drawer)
+					outlineView.addSubview(clipView)
+					collapseOverlays.append(clipView)
 
-				iconStack.layer?.animate("transform.translation.y", from: clipH, to: CGFloat(0), duration: duration, timing: timing, key: "drawerSlide")
-				if isPinned {
-					iconStack.alphaValue = 0
-					iconStack.layer?.animate("opacity", from: Float(1), to: Float(0), duration: duration, timing: timing, key: "drawerFade")
+					if abs(shift + scrollDelta) > 0.5 {
+						clipView.layer?.animate("transform.translation.y", from: shift + scrollDelta, to: CGFloat(0), duration: duration, timing: timing, key: "drawerAnchor")
+					}
+					let contentDuration = transition == .clearToday ? Self.drawerDuration(forHeight: clipH, base: duration) : duration
+					drawer.layer?.animate("transform.translation.y", from: clipH, to: CGFloat(0), duration: contentDuration, timing: timing, key: "drawerSlide")
+					if fadesInPlace {
+						drawer.alphaValue = 0
+						drawer.layer?.animate("opacity", from: Float(1), to: Float(0), duration: contentDuration, timing: timing, key: "drawerFade")
+					}
 				}
 			}
-
-			activeAnimationCleanup = {
-				CATransaction.withoutAnimation {
-					for layer in animatedLayers {
-						layer.removeAnimation(forKey: "outlineSlide")
-						layer.removeAnimation(forKey: "outlineFade")
-						layer.mask?.removeAllAnimations()
-						layer.mask = nil
-					}
-					collapseOverlay?.removeFromSuperview()
+		}) {
+			CATransaction.withoutAnimation {
+				for layer in animatedLayers {
+					layer.removeAnimation(forKey: "outlineSlide")
+					layer.removeAnimation(forKey: "outlineFade")
+					layer.mask?.removeAllAnimations()
+					layer.mask = nil
 				}
+				collapseOverlays.forEach { $0.removeFromSuperview() }
 			}
-		}) { [weak self] in
-			guard let self, self.animationGeneration == gen else { return }
-			self.clearActiveAnimation()
 		}
 	}
 
@@ -536,7 +686,11 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 				guard let folder = store.folders[id: folderID], let cell = cell as? SidebarFolderCellView else { return }
 				cell.configure(symbol: folder.isExpanded ? "folder.fill" : "folder", title: folder.name, textColor: palette.primaryText, iconColor: palette.secondaryText, hoverFill: palette.hoverFill, weight: .semibold, iconPointSize: 16.5)
 			case .divider:
-				(cell as? SidebarDividerCellView)?.configure(palette: palette)
+				(cell as? SidebarDividerCellView)?.configure(
+					palette: palette,
+					hasPinnedAbove: hasPinnedAbove,
+					isSidebarHovered: !isTransitioning && (sidebar?.isSidebarHovered ?? false)
+				)
 			case .newTabButton:
 				(cell as? SidebarFolderCellView)?.configure(symbol: "plus", title: "New tab", textColor: palette.secondaryText, iconColor: palette.secondaryText, hoverFill: palette.hoverFill, weight: .medium, iconPointSize: 14)
 		}
@@ -635,6 +789,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 			}
 		}
 		let today = store.todayTabs(in: spaceID)
+		hasPinnedAbove = !roots.isEmpty
 		hasTodayTabs = !today.isEmpty
 		if hasTodayTabs {
 			roots.append(node(.divider))
@@ -655,11 +810,25 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		spaceHeaderEmoji.font = .systemFont(ofSize: 13.5)
 		spaceHeaderEmoji.alignment = .center
 		spaceHeaderLabel.configureLabel(size: 13, weight: .semibold, lineBreak: .byTruncatingTail, compressible: true)
+		spaceHeaderLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+		spaceHeaderLabel.usesSingleLineMode = true
+		spaceHeaderLabel.focusRingType = .none
+		spaceHeaderLabel.delegate = self
 		spaceMenuButton.configureIcon(symbol: "ellipsis", pointSize: 13, weight: .semibold, tooltip: "Space Options", size: 24) { [weak self] in
 			guard let self else { return }
 			self.sidebar?.showSpaceMenu(relativeTo: self.spaceMenuButton, headerRow: self.spaceHeaderRow)
 		}
 		spaceMenuButton.isHidden = true
+		spaceDoneLabel.configureLabel(size: 12, weight: .semibold)
+		spaceDoneLabel.requireHorizontalSize()
+		spaceDoneButton.requireHorizontalSize()
+		spaceDoneButton.configureAsAccessibleButton(label: "Done")
+		spaceDoneButton.isHidden = true
+		spaceDoneButton.onClick = { [weak self] in self?.endSpaceRename(commit: true) }
+		spaceDoneButton.onHoverChanged = { [weak self] _ in self?.updateSpaceDoneButtonColor() }
+		spaceDoneButton.onPressChanged = { [weak self] _ in self?.updateSpaceDoneButtonColor() }
+		spaceDoneButton.addSubview(spaceDoneLabel)
+		spaceDoneLabel.snp.makeConstraints { $0.leading.trailing.equalToSuperview().inset(4); $0.centerY.equalToSuperview() }
 		if store.isPrivate {
 			spaceHeaderEmoji.isHidden = true
 			spaceHeaderPrivateIcon.symbolConfiguration = .init(pointSize: 12, weight: .semibold)
@@ -669,19 +838,38 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 			spaceHeaderPrivateIcon.pinEdges(to: spaceHeaderBadge)
 		} else {
 			spaceHeaderRow.onHoverChanged = { [weak self] _ in self?.updateSpaceHeaderAppearance() }
-			spaceHeaderRow.onClick = { [weak self] in self?.sidebar?.togglePinnedTabsCollapsed() }
+			spaceHeaderRow.onClick = { [weak self] in
+				guard let self, !self.isRenamingSpace else { return }
+				self.sidebar?.endPickingSpaceIcon()
+				self.sidebar?.togglePinnedTabsCollapsed()
+			}
+			let makeContextMenu: () -> NSMenu? = { [weak self] in
+				guard let self, !self.isRenamingSpace, let space = self.store.spaces[id: self.spaceID] else { return nil }
+				return self.sidebar?.makeSpaceMenu(for: space)
+			}
+			spaceHeaderRow.contextMenuProvider = makeContextMenu
+			spaceMenuButton.contextMenuProvider = makeContextMenu
 			spaceHeaderChevronLayer.bounds = CGRect(x: 0, y: 0, width: 16, height: 16)
 			spaceHeaderChevronLayer.position = CGPoint(x: 8, y: 8)
 			spaceHeaderChevronLayer.contentsGravity = .center
 			spaceHeaderChevronLayer.isHidden = true
 			spaceHeaderBadge.layer?.addSublayer(spaceHeaderChevronLayer)
 		}
-		spaceHeaderRow.addSubviews(spaceHeaderEmoji, spaceHeaderBadge, spaceHeaderLabel, spaceMenuButton)
+		spaceHeaderTrailingStack.requireHorizontalSize()
+		for v: NSView in [spaceMenuButton, spaceDoneButton] {
+			spaceHeaderTrailingStack.addArrangedSubview(v)
+		}
+		spaceHeaderRow.addSubviews(spaceHeaderEmoji, spaceHeaderBadge, spaceHeaderLabel, spaceHeaderTrailingStack)
 		spaceHeaderRow.snp.makeConstraints { $0.height.equalTo(36) }
 		spaceHeaderBadge.snp.makeConstraints { $0.leading.equalToSuperview().offset(10); $0.centerY.equalToSuperview(); $0.size.equalTo(16) }
 		spaceHeaderEmoji.snp.makeConstraints { $0.center.equalTo(spaceHeaderBadge) }
-		spaceHeaderLabel.snp.makeConstraints { $0.leading.equalTo(spaceHeaderBadge.snp.trailing).offset(11); $0.centerY.equalToSuperview(); $0.trailing.lessThanOrEqualTo(spaceMenuButton.snp.leading).offset(-6) }
-		spaceMenuButton.snp.makeConstraints { $0.trailing.equalToSuperview().inset(5); $0.centerY.equalToSuperview() }
+		spaceHeaderLabel.snp.makeConstraints {
+			$0.leading.equalTo(spaceHeaderBadge.snp.trailing).offset(11)
+			$0.centerY.equalToSuperview()
+			$0.trailing.equalTo(spaceHeaderTrailingStack.snp.leading).offset(-6)
+		}
+		spaceHeaderTrailingStack.snp.makeConstraints { $0.trailing.equalToSuperview().inset(5); $0.centerY.equalToSuperview() }
+		spaceDoneButton.snp.makeConstraints { $0.height.equalTo(24) }
 
 		favoritesGrid.allowsDragging = !store.isPrivate
 		favoritesGrid.onSelect = { [weak self] in self?.store.selectTab($0) }
@@ -697,7 +885,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		outlineView.addTableColumn(column); outlineView.outlineTableColumn = column
 		outlineView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
 		outlineView.style = .plain; outlineView.headerView = nil; outlineView.backgroundColor = .clear
-		outlineView.selectionHighlightStyle = .none; outlineView.focusRingType = .none
+		outlineView.selectionHighlightStyle = .none; outlineView.focusRingType = .none; outlineView.refusesFirstResponder = true
 		outlineView.indentationPerLevel = 15; outlineView.rowHeight = 37; outlineView.intercellSpacing = NSSize(width: 0, height: 4)
 		outlineView.dataSource = self; outlineView.delegate = self
 		outlineView.target = self; outlineView.action = #selector(outlineClicked(_:))
@@ -765,6 +953,8 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 	}
 
 	@objc private func outlineClicked(_ sender: NSOutlineView) {
+		endSpaceRename(commit: true)
+		sidebar?.endPickingSpaceIcon()
 		let row = sender.clickedRow
 		guard row >= 0, let node = sender.item(atRow: row) as? SidebarNode else { return }
 		switch node.kind {
@@ -803,8 +993,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 			case .divider:
 				let dividerCell = outlineView.dequeueCell(SidebarDividerCellView.identifier) { SidebarDividerCellView() }
 				dividerCell.onClear = { [weak self] in
-					guard let self, let sid = self.store.activeSpaceID else { return }
-					self.store.removeTabsAfterConfirmingUnload(self.store.todayTabs(in: sid), partial: true, in: sid)
+					self?.sidebar?.clearTodayTabs(in: self?.spaceID)
 				}
 				cell = dividerCell
 			case .newTabButton:
@@ -873,7 +1062,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 			guard !store.isPrivate else { return nil }
 			let menu = NSMenu()
 			menu.addAction("New Folder…") { [weak sidebar] in sidebar?.promptNewFolder() }
-			menu.addAction("New Space…") { [weak sidebar] in sidebar?.presentSpaceEditor() }
+			menu.addAction("New Space…") { [weak sidebar] in sidebar?.presentNewSpace() }
 			return menu
 		}
 		switch node.kind {

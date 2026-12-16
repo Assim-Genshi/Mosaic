@@ -31,7 +31,44 @@ extension CATransaction {
 }
 
 @MainActor
+final class LayerAnimationSession {
+	private var generation = 0
+	private var pendingCleanup: (() -> Void)?
+
+	func invalidate() {
+		generation &+= 1
+		pendingCleanup = nil
+	}
+
+	func finishPending() {
+		generation &+= 1
+		let cleanup = pendingCleanup
+		pendingCleanup = nil
+		cleanup?()
+	}
+
+	func run(_ animations: () -> Void, onComplete: @escaping @MainActor () -> Void) {
+		generation &+= 1
+		let gen = generation
+		pendingCleanup = onComplete
+		CATransaction.animate(animations) { [weak self] in
+			guard let self, self.generation == gen else { return }
+			self.pendingCleanup = nil
+			onComplete()
+		}
+	}
+}
+
+@MainActor
 extension CALayer {
+	var isEffectivelyFlipped: Bool {
+		superlayer?.isGeometryFlipped ?? isGeometryFlipped
+	}
+
+	var verticalDirection: CGFloat {
+		isEffectivelyFlipped ? 1 : -1
+	}
+
 	private func commitAnimation(_ anim: CABasicAnimation, _ keyPath: String, from: Any?, to: Any, key: String?) {
 		let start = from ?? presentation()?.value(forKeyPath: keyPath) ?? value(forKeyPath: keyPath)
 		CATransaction.withoutAnimation { setValue(to, forKeyPath: keyPath) }
@@ -39,13 +76,57 @@ extension CALayer {
 		add(anim, forKey: key ?? keyPath)
 	}
 
+	func liveScalar(_ keyPath: String, default fallback: CGFloat = 0) -> CGFloat {
+		let raw = presentation()?.value(forKeyPath: keyPath) ?? value(forKeyPath: keyPath)
+		return (raw as? NSNumber).map { CGFloat($0.doubleValue) } ?? fallback
+	}
+
+	func setImmediate(_ keyPath: String, to value: Any, key: String? = nil) {
+		CATransaction.withoutAnimation {
+			removeAnimation(forKey: key ?? keyPath)
+			setValue(value, forKeyPath: keyPath)
+		}
+	}
+
+	func setAnimated(
+		_ keyPath: String, from: CGFloat? = nil, to: CGFloat,
+		duration: CFTimeInterval, animated: Bool,
+		timing: CAMediaTimingFunction = .mosaicEaseOut, key: String? = nil
+	) {
+		let animKey = key ?? keyPath
+		if animated, from == nil, animation(forKey: animKey) != nil,
+		   let model = (value(forKeyPath: keyPath) as? NSNumber).map({ CGFloat($0.doubleValue) }),
+		   abs(model - to) < 0.002 {
+			return
+		}
+		let current = from ?? liveScalar(keyPath)
+		if !animated || abs(current - to) < 0.002 {
+			setImmediate(keyPath, to: to, key: animKey)
+		} else {
+			animate(keyPath, from: current, to: to, duration: duration, timing: timing, key: animKey)
+		}
+	}
+
 	func animate(
 		_ keyPath: String, from: Any? = nil, to: Any, duration: CFTimeInterval,
-		timing: CAMediaTimingFunction = .init(name: .easeOut), key: String? = nil
+		delay: CFTimeInterval = 0, timing: CAMediaTimingFunction = .init(name: .easeOut), key: String? = nil
 	) {
 		let anim = CABasicAnimation(keyPath: keyPath)
 		anim.duration = duration; anim.timingFunction = timing
+		if delay > 0 {
+			anim.beginTime = CACurrentMediaTime() + delay
+			anim.fillMode = .backwards
+		}
 		commitAnimation(anim, keyPath, from: from, to: to, key: key)
+	}
+
+	func animateSpaceSlide(
+		from: CGFloat, to: CGFloat,
+		keyPath: String = "sublayerTransform.translation.x",
+		initialVelocity: CGFloat = 0,
+		key: String = "spaceSlide"
+	) {
+		animateSpring(keyPath, from: from, to: to, stiffness: 620, damping: 49, initialVelocity: initialVelocity, maxDuration: 0.22, key: key)
 	}
 
 	@discardableResult
@@ -108,6 +189,27 @@ extension CASpringAnimation {
 final class PassthroughView: NSView {
 	override func hitTest(_: NSPoint) -> NSView? {
 		nil
+	}
+}
+
+@MainActor
+final class HoverTrackView: NSView {
+	var onHoverChanged: ((Bool) -> Void)?
+
+	override init(frame frameRect: NSRect) {
+		super.init(frame: frameRect); installHoverTracking()
+	}
+
+	@available(*, unavailable) required init?(coder _: NSCoder) {
+		fatalError("init(coder:) is unavailable")
+	}
+
+	override func mouseEntered(with _: NSEvent) {
+		onHoverChanged?(true)
+	}
+
+	override func mouseExited(with _: NSEvent) {
+		onHoverChanged?(false)
 	}
 }
 
@@ -204,8 +306,115 @@ extension NSView {
 		window.map { bounds.contains(convert($0.mouseLocationOutsideOfEventStream, from: nil)) } ?? false
 	}
 
+	var canAnimateMotion: Bool {
+		window?.isVisible == true && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+	}
+
+	@discardableResult
+	func syncCenteredLayer(in containerBounds: NSRect) -> Bool {
+		let resized = bounds.size != containerBounds.size
+		if resized {
+			frame = containerBounds
+		}
+		let center = CGPoint(x: containerBounds.midX, y: containerBounds.midY)
+		if let layer, layer.anchorPoint != CGPoint(x: 0.5, y: 0.5) || layer.position != center {
+			CATransaction.withoutAnimation {
+				layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+				layer.position = center
+			}
+		}
+		return resized
+	}
+
 	func installHoverTracking(owner: Any? = nil) {
 		addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: owner ?? self))
+	}
+
+	func requireHorizontalSize() {
+		if let stack = self as? NSStackView {
+			stack.setHuggingPriority(.required, for: .horizontal)
+		}
+		setContentHuggingPriority(.required, for: .horizontal)
+		setContentCompressionResistancePriority(.required, for: .horizontal)
+	}
+
+	func animateSlideFade(
+		visible: Bool,
+		offsetY: (showFrom: CGFloat, hideTo: CGFloat),
+		durations: (showOpacity: CFTimeInterval, showMove: CFTimeInterval, hide: CFTimeInterval) = (0.13, 0.16, 0.10),
+		animated: Bool = true,
+		session: LayerAnimationSession,
+		keyPrefix: String,
+		onHidden: (@MainActor () -> Void)? = nil
+	) {
+		let wasHidden = isHidden
+		session.invalidate()
+		if visible { isHidden = false; superview?.layoutSubtreeIfNeeded() }
+		let reset: @MainActor (Bool) -> Void = { [weak self] hidden in
+			guard let self else { return }
+			self.isHidden = hidden
+			CATransaction.withoutAnimation {
+				self.layer?.removeAnimation(forKey: "\(keyPrefix).opacity")
+				self.layer?.removeAnimation(forKey: "\(keyPrefix).y")
+				self.layer?.opacity = 1; self.layer?.transform = CATransform3DIdentity
+			}
+			if hidden { onHidden?() }
+		}
+		guard animated, let layer, canAnimateMotion else { reset(!visible); return }
+		let timing: CAMediaTimingFunction = visible ? .mosaicEaseOut : CAMediaTimingFunction(name: .easeIn)
+		let run = {
+			layer.animate("opacity", from: visible && wasHidden ? Float(0) : nil, to: Float(visible ? 1 : 0), duration: visible ? durations.showOpacity : durations.hide, timing: timing, key: "\(keyPrefix).opacity")
+			layer.animate("transform.translation.y", from: visible && wasHidden ? offsetY.showFrom : nil, to: visible ? CGFloat(0) : offsetY.hideTo, duration: visible ? durations.showMove : durations.hide, timing: timing, key: "\(keyPrefix).y")
+		}
+		if visible { CATransaction.animate(run) } else { session.run(run) { reset(true) } }
+	}
+}
+
+struct HoverFillModifier<S: Shape>: ViewModifier {
+	let shape: S
+	let base: Double
+	let hover: Double
+	@State private var isHovered = false
+
+	func body(content: Content) -> some View {
+		content
+			.background(shape.fill(Color.primary.opacity(isHovered ? hover : base)))
+			.onHover { isHovered = $0 }
+	}
+}
+
+struct PressScaleButtonStyle: ButtonStyle {
+	var pressedScale: CGFloat = 0.974
+	@Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+	func makeBody(configuration: Configuration) -> some View {
+		configuration.label
+			.scaleEffect(configuration.isPressed && !reduceMotion ? pressedScale : 1.0)
+			.animation(reduceMotion ? nil : .spring(duration: 0.16, bounce: 0.2), value: configuration.isPressed)
+	}
+}
+
+extension View {
+	func hoverFill<S: Shape>(in shape: S, base: Double = 0, hover: Double) -> some View {
+		modifier(HoverFillModifier(shape: shape, base: base, hover: hover))
+	}
+}
+
+struct NSViewAnchor: NSViewRepresentable {
+	private final class PassthroughView: NSView {
+		override func hitTest(_: NSPoint) -> NSView? { nil }
+	}
+
+	let onAttach: @MainActor (NSView) -> Void
+
+	func makeNSView(context _: Context) -> NSView {
+		let view = PassthroughView()
+		onAttach(view)
+		return view
+	}
+
+	func updateNSView(_ view: NSView, context _: Context) {
+		onAttach(view)
 	}
 }
 
@@ -381,6 +590,19 @@ class ClickableView: NSView {
 		false
 	}
 
+	func configureAsAccessibleButton(label: String) {
+		absorbsChildClicks = true
+		setAccessibilityElement(true)
+		setAccessibilityRole(.button)
+		setAccessibilityLabel(label)
+	}
+
+	override func accessibilityPerformPress() -> Bool {
+		guard isEnabled else { return false }
+		onClick?()
+		return true
+	}
+
 	override func hitTest(_ point: NSPoint) -> NSView? {
 		guard isEnabled, !isHidden else { return nil }
 		if absorbsChildClicks {
@@ -425,8 +647,15 @@ class ClickableView: NSView {
 	}
 
 	override func mouseDragged(with event: NSEvent) {
-		guard isEnabled, let start = mouseDownPoint, let onBeginDrag else { return }
+		guard isEnabled, let start = mouseDownPoint else { return }
 		let cur = convert(event.locationInWindow, from: nil)
+		guard let onBeginDrag else {
+			let inside = bounds.contains(cur)
+			if isPressed != inside {
+				isPressed = inside; onPressChanged?(inside)
+			}
+			return
+		}
 		guard hypot(cur.x - start.x, cur.y - start.y) >= dragThreshold else { return }
 		mouseDownPoint = nil
 		if isPressed {
@@ -461,6 +690,100 @@ class ClickableView: NSView {
 private final class PassthroughImageView: NSImageView {
 	override func hitTest(_: NSPoint) -> NSView? {
 		nil
+	}
+}
+
+@MainActor
+final class EmojiPickerAnchorView: NSView, @MainActor NSTextInputClient {
+	weak var anchorView: NSView?
+	var onInsert: ((String) -> Void)?
+	var onDelete: (() -> Void)?
+	var onSubmit: (() -> Void)?
+	var onCancel: (() -> Void)?
+	var onActiveChanged: ((Bool) -> Void)?
+
+	private(set) var isActive = false {
+		didSet {
+			guard isActive != oldValue else { return }
+			onActiveChanged?(isActive)
+		}
+	}
+
+	override var acceptsFirstResponder: Bool {
+		isActive
+	}
+
+	override func hitTest(_: NSPoint) -> NSView? {
+		nil
+	}
+
+	func presentCharacterPalette(relativeTo anchor: NSView? = nil, deferOrderFront: Bool = false) {
+		if let anchor {
+			anchorView = anchor
+		}
+		isActive = true
+		window?.makeFirstResponder(self)
+		if deferOrderFront {
+			Task { @MainActor [weak self] in
+				guard let self, self.isActive, self.window?.firstResponder === self else { return }
+				NSApp.orderFrontCharacterPalette(self)
+			}
+		} else {
+			NSApp.orderFrontCharacterPalette(self)
+		}
+	}
+
+	func dismiss() {
+		guard isActive else { return }
+		isActive = false
+		if window?.firstResponder === self {
+			window?.makeFirstResponder(nil)
+		}
+	}
+
+	override func resignFirstResponder() -> Bool {
+		let resigned = super.resignFirstResponder()
+		if resigned {
+			isActive = false
+		}
+		return resigned
+	}
+
+	override func keyDown(with event: NSEvent) {
+		interpretKeyEvents([event])
+	}
+
+	func insertText(_ string: Any, replacementRange _: NSRange) {
+		let raw = (string as? String) ?? (string as? NSAttributedString)?.string ?? ""
+		if let first = raw.trimmed.first {
+			onInsert?(String(first))
+		}
+	}
+
+	override func doCommand(by selector: Selector) {
+		if selector == #selector(NSResponder.deleteBackward(_:)) || selector == #selector(NSResponder.deleteForward(_:)) {
+			onDelete?(); return
+		}
+		if selector == #selector(NSResponder.cancelOperation(_:)) {
+			dismiss(); onCancel?(); return
+		}
+		if selector == #selector(NSResponder.insertNewline(_:)) {
+			onSubmit?(); return
+		}
+		super.doCommand(by: selector)
+	}
+
+	func setMarkedText(_: Any, selectedRange _: NSRange, replacementRange _: NSRange) {}
+	func unmarkText() {}
+	func selectedRange() -> NSRange { NSRange(location: 0, length: 0) }
+	func markedRange() -> NSRange { NSRange(location: NSNotFound, length: 0) }
+	func hasMarkedText() -> Bool { false }
+	func attributedSubstring(forProposedRange _: NSRange, actualRange _: NSRangePointer?) -> NSAttributedString? { nil }
+	func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
+	func characterIndex(for _: NSPoint) -> Int { 0 }
+	func firstRect(forCharacterRange _: NSRange, actualRange _: NSRangePointer?) -> NSRect {
+		let target = anchorView ?? self
+		return target.window?.convertToScreen(target.convert(target.bounds, to: nil)) ?? .zero
 	}
 }
 
@@ -638,18 +961,8 @@ final class HoverIconButton: NSButton {
 	}
 
 	private func syncIconLayers() {
-		let center = CGPoint(x: bounds.midX, y: bounds.midY)
 		for subview in [iconView, checkmarkView].compactMap(\.self) {
-			if subview.bounds.size != bounds.size {
-				subview.frame = bounds
-			}
-			guard let layer = subview.layer else { continue }
-			if layer.anchorPoint != CGPoint(x: 0.5, y: 0.5) || layer.position != center {
-				CATransaction.withoutAnimation {
-					layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-					layer.position = center
-				}
-			}
+			subview.syncCenteredLayer(in: bounds)
 		}
 	}
 
@@ -677,8 +990,7 @@ final class HoverIconButton: NSButton {
 		isIconPressed = effective
 		guard let layer = iconView?.layer else { return }
 		syncIconLayers()
-		let flipped = layer.superlayer?.isGeometryFlipped ?? layer.isGeometryFlipped
-		guard let spec = Self.pressAnimationSpec(for: pressEffect, pressed: effective, isGeometryFlipped: flipped) else { return }
+		guard let spec = Self.pressAnimationSpec(for: pressEffect, pressed: effective, isGeometryFlipped: layer.isEffectivelyFlipped) else { return }
 		let targetOpacity: Float = effective ? 1.0 : restIconOpacity
 		if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
 			CATransaction.withoutAnimation {
@@ -759,6 +1071,11 @@ final class HoverIconButton: NSButton {
 
 	override func mouseExited(with _: NSEvent) {
 		isHovered = false; updateHoverFill(); onHoverChanged?(false)
+	}
+
+	func syncHover() {
+		let inside = isMouseInside
+		if isHovered != inside { isHovered = inside; updateHoverFill(); onHoverChanged?(inside) }
 	}
 
 	override func mouseDown(with event: NSEvent) {
@@ -956,6 +1273,22 @@ extension NSMenu {
 		let item = NSMenuItem.makeShareItem(for: items, enabled: enabled)
 		addItem(item)
 		return item
+	}
+
+	static func makeProfileMenu(
+		profiles: [Profile],
+		selectedID: UUID?,
+		onSelect: @escaping @MainActor (UUID) -> Void
+	) -> NSMenu {
+		let menu = NSMenu()
+		for profile in profiles {
+			let profileID = profile.id
+			let item = menu.addAction(profile.name) { onSelect(profileID) }
+			item.state = profileID == selectedID ? .on : .off
+		}
+		menu.addItem(.separator())
+		menu.addAction("New Profile…") { AppAction.showProfilesSettings.send() }
+		return menu
 	}
 }
 
@@ -1195,11 +1528,9 @@ extension NSPopover {
 		popover.behavior = .transient
 		popover.delegate = delegate
 		let hosting = NSHostingController(rootView: content)
-		if let width {
-			hosting.sizingOptions = .preferredContentSize
-			hosting.preferredContentSize = hosting.sizeThatFits(in: CGSize(width: width, height: maxHeight))
-			popover.contentSize = hosting.preferredContentSize
-		}
+		hosting.sizingOptions = .preferredContentSize
+		hosting.preferredContentSize = hosting.sizeThatFits(in: CGSize(width: width ?? 600, height: maxHeight))
+		popover.contentSize = hosting.preferredContentSize
 		popover.contentViewController = hosting
 		popover.show(relativeTo: rect ?? view.bounds, of: view, preferredEdge: preferredEdge)
 		if let sharingType = view.window?.sharingType {
@@ -1243,8 +1574,8 @@ final class LoadingIndicatorView: NSView {
 	private weak var boundWebView: MosaicWebView?
 	private var loadingObservation: NSKeyValueObservation?
 	private var timelineTask: Task<Void, Never>?
-	private var fillColor: NSColor = SpacePalette.defaultGraphite.overlay(dark: 0.78, light: 0.68)
-	private var trackColor: NSColor = SpacePalette.defaultGraphite.overlay(dark: 0.21, light: 0.18)
+	private var fillColor: NSColor = SpacePalette.default.overlay(dark: 0.78, light: 0.68)
+	private var trackColor: NSColor = SpacePalette.default.overlay(dark: 0.21, light: 0.18)
 	private var phase: Phase = .idle {
 		didSet {
 			if phase.isActive != oldValue.isActive {

@@ -123,6 +123,14 @@ extension Space {
 	var displayLabel: String {
 		iconName.isEmpty ? name : "\(iconName) \(name)"
 	}
+
+	var theme: SpaceTheme {
+		SpaceTheme.resolve(
+			tintHex: tintHex,
+			accentHex: accentHex,
+			gradientHexes: SpaceTheme.parseGradientHexes(gradientHexes)
+		)
+	}
 }
 
 extension TabRecord {
@@ -385,24 +393,135 @@ enum URLResolver: Sendable {
 }
 
 struct SpaceTheme: Equatable, Hashable, Sendable, Identifiable {
+	struct Page: Equatable, Hashable, Sendable, Identifiable {
+		let id: String
+		let name: String
+		let presets: [SpaceTheme]
+	}
+
 	var id: String
 	var name: String
 	var tintHex: String
 	var accentHex: String
+	var gradientHexes: [String] = []
 
-	static let graphite = SpaceTheme(id: "graphite", name: "Graphite", tintHex: "#1A1A1C", accentHex: "#A1A1AA")
-	static let ocean = SpaceTheme(id: "ocean", name: "Ocean", tintHex: "#162936", accentHex: "#67E8F9")
-	static let forest = SpaceTheme(id: "forest", name: "Forest", tintHex: "#1A2B26", accentHex: "#6EE7B7")
-	static let incognito = SpaceTheme(id: "incognito", name: "Incognito", tintHex: "#000000", accentHex: "#A1A1AA")
+	init(id: String, name: String, tintHex: String, accentHex: String? = nil, gradientHexes: [String] = []) {
+		self.id = id
+		self.name = name
+		self.tintHex = tintHex
+		self.accentHex = accentHex ?? Self.derivedAccentHex(for: tintHex)
+		self.gradientHexes = gradientHexes
+	}
 
-	static let presets: [SpaceTheme] = [
-		.graphite, .ocean, .forest,
-		SpaceTheme(id: "plum", name: "Plum", tintHex: "#2A1F33", accentHex: "#C4B5FD"),
-		SpaceTheme(id: "ember", name: "Ember", tintHex: "#311E1D", accentHex: "#FCA5A5"),
-		SpaceTheme(id: "sand", name: "Sand", tintHex: "#2F281D", accentHex: "#FCD34D"),
-		SpaceTheme(id: "mist", name: "Mist", tintHex: "#DCE3EE", accentHex: "#2563EB"),
-		SpaceTheme(id: "sage", name: "Sage", tintHex: "#DCE9E3", accentHex: "#059669"),
+	var swatchHexes: [String] {
+		gradientHexes.count >= 2 ? gradientHexes : [tintHex]
+	}
+
+	var encodedGradientHexes: String? {
+		gradientHexes.count >= 2 ? gradientHexes.joined(separator: ",") : nil
+	}
+
+	var isDark: Bool {
+		let colors = Self.sampledRGBStops(swatchHexes.compactMap(Self.parseHexRGB))
+		guard !colors.isEmpty else { return true }
+		let n = Double(colors.count)
+		let avg = colors.reduce((r: 0.0, g: 0.0, b: 0.0)) { ($0.r + $1.r, $0.g + $1.g, $0.b + $1.b) }
+		return Self.isDarkRGB(r: avg.r / n, g: avg.g / n, b: avg.b / n)
+	}
+
+	static func sampledRGBStops<T>(_ items: [T]) -> [T] {
+		items.count > 3 ? [items[0], items[items.count / 2], items[items.count - 1]] : items
+	}
+
+	private static func singlePage(id: String, name: String, items: [(String, String)]) -> Page {
+		Page(
+			id: id,
+			name: name,
+			presets: items.enumerated().map { index, item in
+				SpaceTheme(id: "\(id)-\(index + 1)", name: item.0, tintHex: item.1)
+			}
+		)
+	}
+
+	private static func gradientPage(id: String, name: String, items: [(String, [String])]) -> Page {
+		Page(
+			id: id,
+			name: name,
+			presets: items.enumerated().map { index, item in
+				SpaceTheme(id: "\(id)-\(index + 1)", name: item.0, tintHex: item.1[0], gradientHexes: item.1)
+			}
+		)
+	}
+
+	static let presetPages: [Page] = [
+		singlePage(id: "brand", name: "Brand", items: [
+			("Cream", "#F2EAE4"),
+			("Pink", "#F29BBB"),
+			("Plum", "#A6729D"),
+			("Coral", "#F25E6B"),
+			("Tangerine", "#FF8558"),
+			("Sunflower", "#F8D558"),
+			("Mint", "#34E895"),
+			("Sky", "#6CBAD9"),
+			("Slate", "#666789"),
+		]),
+		gradientPage(id: "analogous", name: "Analogous", items: [
+			("Cream Blend", ["#F2EAE4", "#EFF1E3", "#F3E4E7"]),
+			("Pink Blend", ["#F29BBB", "#EFB19B", "#EE9BEA"]),
+			("Plum Blend", ["#A6729D", "#A6727F", "#8A73A1"]),
+			("Coral Blend", ["#F25E6B", "#EAAF5A", "#F25EC3"]),
+			("Tangerine Blend", ["#FF8558", "#F0E941", "#FF5597"]),
+			("Sunflower Blend", ["#F8D558", "#A4F454", "#FF7567"]),
+			("Mint Blend", ["#34E895", "#38E5E7", "#7BE762"]),
+			("Sky Blend", ["#6CBAD9", "#7F7EDC", "#5CD8B8"]),
+			("Slate Blend", ["#666789", "#7F6589", "#607D88"]),
+		]),
+		singlePage(id: "pastel", name: "Pastel", items: [
+			("Porcelain", "#FEFBFA"),
+			("Blush", "#FFE9F3"),
+			("Lilac", "#F1D1EC"),
+			("Rose", "#FFCBD1"),
+			("Peach", "#FFE0D3"),
+			("Butter", "#FFF9E5"),
+			("Honeydew", "#DEFDEB"),
+			("Ice", "#DCF3FC"),
+			("Periwinkle", "#C5C6E5"),
+		]),
+		singlePage(id: "drab", name: "Drab", items: [
+			("Aubergine", "#4E3A5A"),
+			("Mulberry", "#693558"),
+			("Terracotta", "#8F4042"),
+			("Ochre", "#B16D40"),
+			("Mustard", "#D7B35D"),
+			("Olive", "#CDCCA4"),
+			("Sage", "#7AA982"),
+			("Forest", "#226149"),
+			("Navy", "#26456B"),
+		]),
+		Page(
+			id: "greyscale",
+			name: "Greyscale",
+			presets: [
+				SpaceTheme(id: "greyscale-1", name: "White", tintHex: "#FFFFFF"),
+				SpaceTheme(id: "greyscale-2", name: "Silver", tintHex: "#E6E6E6"),
+				SpaceTheme(id: "greyscale-3", name: "Fog", tintHex: "#CCCCCC"),
+				SpaceTheme(id: "greyscale-4", name: "Ash", tintHex: "#B3B3B3"),
+				SpaceTheme(id: "greyscale-5", name: "Grey", tintHex: "#808080"),
+				SpaceTheme(id: "greyscale-6", name: "Pewter", tintHex: "#666666"),
+				SpaceTheme(id: "greyscale-7", name: "Graphite", tintHex: "#333333"),
+				.default,
+				.incognito,
+			]
+		),
 	]
+
+	static let `default` = SpaceTheme(id: "greyscale-8", name: "Charcoal", tintHex: "#1A1A1A")
+	static let incognito = SpaceTheme(id: "greyscale-9", name: "Black", tintHex: "#000000")
+	static let presets: [SpaceTheme] = presetPages.flatMap(\.presets)
+
+	static func pageIndex(for theme: SpaceTheme) -> Int? {
+		presetPages.firstIndex { page in page.presets.contains { $0.id == theme.id } }
+	}
 
 	static func parseHexRGB(_ hex: String) -> (r: Double, g: Double, b: Double)? {
 		var cleaned = hex.trimmed
@@ -422,30 +541,51 @@ struct SpaceTheme: Equatable, Hashable, Sendable, Identifiable {
 		return String(format: "#%02X%02X%02X", byte(r), byte(g), byte(b))
 	}
 
-	static func resolve(tintHex: String, accentHex: String? = nil) -> SpaceTheme {
-		func normalize(_ hex: String) -> String {
-			let upper = hex.trimmed.uppercased()
-			return upper.hasPrefix("#") ? upper : "#\(upper)"
-		}
-		let normalizedTint = normalize(tintHex)
-		guard let rgb = parseHexRGB(normalizedTint) else { return .graphite }
-		let normalizedAccent = accentHex.map(normalize).flatMap { parseHexRGB($0) != nil ? $0 : nil }
+	static func derivedAccentHex(for tintHex: String) -> String {
+		guard let rgb = parseHexRGB(tintHex) else { return "#A1A1AA" }
+		let isDark = isDarkRGB(r: rgb.r, g: rgb.g, b: rgb.b)
+		let target = isDark ? 1.0 : 0.0
+		let mix = isDark ? 0.55 : 0.45
+		return formatHexRGB(
+			r: rgb.r + (target - rgb.r) * mix,
+			g: rgb.g + (target - rgb.g) * mix,
+			b: rgb.b + (target - rgb.b) * mix
+		)
+	}
+
+	private static func normalizeHex(_ hex: String) -> String? {
+		let upper = hex.trimmed.uppercased()
+		let prefixed = upper.hasPrefix("#") ? upper : "#\(upper)"
+		return parseHexRGB(prefixed) != nil ? prefixed : nil
+	}
+
+	static func parseGradientHexes(_ encoded: String?) -> [String] {
+		guard let encoded, !encoded.isEmpty else { return [] }
+		let parsed = encoded.split(separator: ",").compactMap { normalizeHex(String($0)) }
+		return parsed.count >= 2 ? parsed : []
+	}
+
+	static func resolve(tintHex: String, accentHex: String? = nil, gradientHexes: [String] = []) -> SpaceTheme {
+		let normalizedGradient = gradientHexes.compactMap(normalizeHex)
+		let validGradient = normalizedGradient.count >= 2 ? normalizedGradient : []
+		guard let normalizedTint = normalizeHex(tintHex) ?? validGradient.first else { return .default }
+		let normalizedAccent = accentHex.flatMap(normalizeHex)
 		if let preset = presets.first(where: {
-			$0.tintHex.uppercased() == normalizedTint
-				&& (normalizedAccent == nil || $0.accentHex.uppercased() == normalizedAccent)
+			$0.tintHex == normalizedTint
+				&& $0.gradientHexes == validGradient
+				&& (normalizedAccent == nil || $0.accentHex == normalizedAccent)
 		}) {
 			return preset
 		}
-		let resolvedAccent: String
-		if let normalizedAccent {
-			resolvedAccent = normalizedAccent
-		} else {
-			let isDark = isDarkRGB(r: rgb.r, g: rgb.g, b: rgb.b)
-			let target = isDark ? 1.0 : 0.0
-			let mix = isDark ? 0.55 : 0.45
-			resolvedAccent = formatHexRGB(r: rgb.r + (target - rgb.r) * mix, g: rgb.g + (target - rgb.g) * mix, b: rgb.b + (target - rgb.b) * mix)
-		}
-		return SpaceTheme(id: "custom:\(normalizedTint)", name: "Custom", tintHex: normalizedTint, accentHex: resolvedAccent)
+		let resolvedAccent = normalizedAccent ?? derivedAccentHex(for: normalizedTint)
+		let idSuffix = validGradient.isEmpty ? normalizedTint : validGradient.joined(separator: ",")
+		return SpaceTheme(
+			id: "custom:\(idSuffix)",
+			name: "Custom",
+			tintHex: normalizedTint,
+			accentHex: resolvedAccent,
+			gradientHexes: validGradient
+		)
 	}
 }
 

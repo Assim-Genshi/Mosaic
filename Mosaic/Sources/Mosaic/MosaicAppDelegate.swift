@@ -434,6 +434,7 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 					session.store.openChromeWebStore(profileID: pid)
 				}
 			case .showExtensionsSettings: session.ensureSettingsWindowController().show(tab: .extensions)
+			case .showProfilesSettings: session.ensureSettingsWindowController().show(tab: .profiles)
 			case .showSettings: session.ensureSettingsWindowController().show()
 			case .importBrowserData: session.showImportWindow()
 			case .checkForUpdates: session.checkForUpdatesManually()

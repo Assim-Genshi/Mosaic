@@ -216,7 +216,7 @@ private struct AgentTabPopoverRow: View {
 final class SidebarAgentPopoverOverlay: NSView {
 	private var hostingView: NSHostingView<SidebarAgentPopoverView>?
 	private var eventMonitor: Any?
-	private var animationToken = 0
+	private let visibilityAnimation = LayerAnimationSession()
 	private weak var anchorView: NSView?
 
 	private(set) var isVisible = false
@@ -266,22 +266,17 @@ final class SidebarAgentPopoverOverlay: NSView {
 
 		let wasVisible = isVisible
 		isVisible = true
-		animationToken &+= 1
-		isHidden = false
-		superview?.layoutSubtreeIfNeeded()
+		animateSlideFade(
+			visible: true,
+			offsetY: (-8, -6),
+			durations: (0.16, 0.20, 0.11),
+			session: visibilityAnimation,
+			keyPrefix: "agentPopover"
+		)
 		layoutSubtreeIfNeeded()
 		installEventMonitor()
 		if !wasVisible {
 			onVisibilityChanged?(true)
-		}
-
-		guard let layer, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
-			layer?.opacity = 1; layer?.transform = CATransform3DIdentity
-			return
-		}
-		CATransaction.animate {
-			layer.animate("opacity", from: Float(0), to: Float(1), duration: 0.16, timing: .mosaicEaseOut, key: "agentPopover.opacity")
-			layer.animate("transform.translation.y", from: CGFloat(-8), to: CGFloat(0), duration: 0.20, timing: .mosaicEaseOut, key: "agentPopover.y")
 		}
 	}
 
@@ -290,27 +285,20 @@ final class SidebarAgentPopoverOverlay: NSView {
 		guard isVisible || !isHidden else { return }
 		let wasVisible = isVisible
 		isVisible = false
-		animationToken &+= 1
-		let token = animationToken
 		if wasVisible {
 			onVisibilityChanged?(false)
 		}
-
-		let cleanup: @MainActor () -> Void = { [weak self] in
-			guard let self, self.animationToken == token else { return }
-			self.isHidden = true
-			self.hostingView?.removeFromSuperview()
-			self.hostingView = nil
-			self.layer?.removeAllAnimations()
-			self.layer?.opacity = 1
-			self.layer?.transform = CATransform3DIdentity
+		animateSlideFade(
+			visible: false,
+			offsetY: (-8, -6),
+			durations: (0.16, 0.20, 0.11),
+			animated: animated,
+			session: visibilityAnimation,
+			keyPrefix: "agentPopover"
+		) { [weak self] in
+			self?.hostingView?.removeFromSuperview()
+			self?.hostingView = nil
 		}
-
-		guard animated, let layer, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { cleanup(); return }
-		CATransaction.animate({
-			layer.animate("opacity", from: nil, to: Float(0), duration: 0.11, timing: .init(name: .easeIn), key: "agentPopover.opacity")
-			layer.animate("transform.translation.y", from: nil, to: CGFloat(-6), duration: 0.11, timing: .init(name: .easeIn), key: "agentPopover.y")
-		}, onComplete: cleanup)
 	}
 
 	private func installEventMonitor() {

@@ -10,7 +10,7 @@ struct ArcSidebarProfile: Identifiable, Equatable, Sendable {
 struct ArcSpace: Equatable, Sendable {
 	var name: String
 	var iconName: String = "✨"
-	var theme: SpaceTheme = .graphite
+	var theme: SpaceTheme = .default
 	var pinnedItems: [ArcSidebarItem] = []
 	var todayTabs: [ArcTab] = []
 }
@@ -225,28 +225,31 @@ enum ArcSidebar: Sendable {
 	}
 
 	private static func theme(from customInfo: [String: Any]?) -> SpaceTheme {
-		guard let windowTheme = customInfo?["windowTheme"] as? [String: Any] else { return .graphite }
+		guard let windowTheme = customInfo?["windowTheme"] as? [String: Any] else { return .default }
 		let palette = windowTheme["primaryColorPalette"] as? [String: Any]
 		let styleColor = nested(windowTheme, "background", "single", "_0", "style", "color", "_0") as? [String: Any]
 
 		let singleRGB = parseRGB(nested(styleColor, "blendedSingleColor", "_0", "color"))
-		let gradientRGB = (nested(styleColor, "blendedGradient", "_0", "baseColors") as? [[String: Any]])?
-			.compactMap(parseRGB)
-			.first
+		let gradientRGBs = (nested(styleColor, "blendedGradient", "_0", "baseColors") as? [[String: Any]])?
+			.compactMap(parseRGB) ?? []
 
 		guard let base = singleRGB
-			?? gradientRGB
+			?? gradientRGBs.first
 			?? parseRGB(palette?["shaded"])
 			?? parseRGB(palette?["shadedDark"])
 			?? parseRGB(styleColor?["blendedSingleColor"])
 			?? parseRGB(palette?["midTone"])
-		else { return .graphite }
+		else { return .default }
 
 		let isDark = SpaceTheme.isDarkRGB(r: base.r, g: base.g, b: base.b)
 		let accentRGB = isDark ? parseRGB(palette?["midTone"]) : parseRGB(palette?["shaded"])
+		let gradientHexes = singleRGB == nil && gradientRGBs.count >= 2
+			? gradientRGBs.map { SpaceTheme.formatHexRGB(r: $0.r, g: $0.g, b: $0.b) }
+			: []
 		return SpaceTheme.resolve(
 			tintHex: SpaceTheme.formatHexRGB(r: base.r, g: base.g, b: base.b),
-			accentHex: accentRGB.map { SpaceTheme.formatHexRGB(r: $0.r, g: $0.g, b: $0.b) }
+			accentHex: accentRGB.map { SpaceTheme.formatHexRGB(r: $0.r, g: $0.g, b: $0.b) },
+			gradientHexes: gradientHexes
 		)
 	}
 

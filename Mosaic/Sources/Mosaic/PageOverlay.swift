@@ -390,7 +390,7 @@ final class PageOverlayView: NSView {
 	@Observable
 	final class Model {
 		var overlayState: PageOverlayState?
-		var palette: SpacePalette = .defaultGraphite
+		var palette: SpacePalette = .default
 		@ObservationIgnored weak var webView: MosaicWebView?
 
 		var delegate: MosaicWebViewDelegate? {

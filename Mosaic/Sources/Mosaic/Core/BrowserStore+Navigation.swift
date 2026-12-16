@@ -46,20 +46,29 @@ extension BrowserStore {
 	func openTab(
 		url: URL, title: String? = nil, kind: TabKind = .today,
 		in spaceID: Space.ID? = nil, folderID: Folder.ID? = nil,
+		insertAfter afterTabID: TabRecord.ID? = nil,
 		select: Bool = true
 	) -> TabRecord? {
 		guard let space = resolvedSpace(for: spaceID) else { return nil }
 		let shouldSelect = select && kind != .agent
 		let timestamp = now
+		var list = siblings(for: kind, profileID: space.profileID, spaceID: space.id, folderID: folderID)
+		let afterIndex = afterTabID.flatMap { id in list.firstIndex { $0.id == id } }
+		let sortOrder = afterIndex.map { $0 + 1 }
+			?? (kind == .today ? (list.first.map { $0.sortOrder - 1 } ?? 0) : nextSortOrder(in: list.map(\.sortOrder)))
 		let tab = TabRecord(
 			id: uuid(), profileID: space.profileID,
 			spaceID: kind == .favorite ? nil : space.id,
 			folderID: kind == .pinned ? folderID : nil,
 			kind: kind, title: URLResolver.resolvedTitle(title, for: url),
 			url: url.absoluteString, pinnedURL: (kind == .pinned || kind == .favorite) ? url.absoluteString : nil,
-			sortOrder: nextSortOrder(in: siblings(for: kind, profileID: space.profileID, spaceID: space.id, folderID: folderID).map(\.sortOrder)),
+			sortOrder: sortOrder,
 			createdAt: timestamp, lastActivatedAt: shouldSelect ? timestamp : nil
 		)
+		if let afterIndex {
+			list.insert(tab, at: afterIndex + 1)
+			return insertTab(tab, in: space.id, select: shouldSelect, orderedSiblings: list)
+		}
 		return insertTab(tab, in: space.id, select: shouldSelect)
 	}
 

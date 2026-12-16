@@ -3,6 +3,17 @@ import SnapKit
 import SwiftUI
 import Observation
 
+enum ToastSegment: Equatable {
+	case text(String)
+	case key(String)
+
+	var plainText: String {
+		switch self {
+			case let .text(s), let .key(s): s
+		}
+	}
+}
+
 @MainActor
 final class ToastView: NSView {
 	static let dwellDuration: Duration = .seconds(5)
@@ -39,14 +50,23 @@ final class ToastView: NSView {
 		isVisible ? super.hitTest(point) : nil
 	}
 
-	func show(_ title: String, shareURL: URL? = nil, dwell: Duration? = dwellDuration) {
+	@discardableResult
+	func show(_ title: String, shareURL: URL? = nil, dwell: Duration? = dwellDuration) -> UUID {
+		show([.text(title)], shareURL: shareURL, dwell: dwell)
+	}
+
+	@discardableResult
+	func show(_ segments: [ToastSegment], shareURL: URL? = nil, dwell: Duration? = dwellDuration) -> UUID {
 		if let superview {
 			superview.addSubview(self, positioned: .above, relativeTo: nil)
 		}
-		state.show(title: title, shareURL: shareURL, dwell: dwell)
+		return state.show(segments: segments, shareURL: shareURL, dwell: dwell)
 	}
 
-	func dismiss(animated: Bool = true) {
+	func dismiss(animated: Bool = true, token: UUID? = nil) {
+		if let token, state.toast?.id != token {
+			return
+		}
 		state.dismiss(animated: animated)
 	}
 }
@@ -55,9 +75,13 @@ final class ToastView: NSView {
 
 private struct ToastMessage: Equatable {
 	let id = UUID()
-	let title: String
+	let segments: [ToastSegment]
 	let shareURL: URL?
 	let dwell: Duration?
+
+	var title: String {
+		segments.map(\.plainText).joined(separator: " ")
+	}
 }
 
 @MainActor
@@ -75,10 +99,11 @@ private final class ToastState {
 		toast != nil && activeSharePickerToastID == toast?.id
 	}
 
-	func show(title: String, shareURL: URL?, dwell: Duration?) {
+	@discardableResult
+	func show(segments: [ToastSegment], shareURL: URL?, dwell: Duration?) -> UUID {
 		let wasNil = displayed == nil
 		let wasPresented = isPresented && toast != nil
-		let next = ToastMessage(title: title, shareURL: shareURL, dwell: dwell)
+		let next = ToastMessage(segments: segments, shareURL: shareURL, dwell: dwell)
 		toast = next
 		displayed = next
 		useHoverExitGrace = false
@@ -87,6 +112,7 @@ private final class ToastState {
 		} else if !wasNil {
 			presentAnimated()
 		}
+		return next.id
 	}
 
 	func presentAnimated() {
@@ -134,11 +160,23 @@ private struct ToastPillView: View {
 		if let message = state.displayed {
 			let showsShare = message.shareURL != nil
 			HStack(spacing: 12) {
-				Text(message.title)
-					.font(.system(size: 13.5, weight: .semibold))
-					.foregroundStyle(.primary)
-					.lineLimit(1)
-					.fixedSize()
+				HStack(spacing: 7) {
+					ForEach(Array(message.segments.enumerated()), id: \.offset) { _, segment in
+						switch segment {
+							case let .text(text):
+								Text(text)
+							case let .key(shortcut):
+								Text(shortcut)
+									.padding(.horizontal, 8)
+									.frame(height: 28)
+									.background(.primary.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+						}
+					}
+				}
+				.font(.system(size: 13.5, weight: .semibold))
+				.foregroundStyle(.primary)
+				.lineLimit(1)
+				.fixedSize()
 
 				if let url = message.shareURL {
 					ToastShareButton(url: url, toastID: message.id, state: state)
@@ -226,21 +264,7 @@ private struct ToastShareButton: View {
 		.buttonStyle(.plain)
 		.help("Share…")
 		.onHover { isHovered = $0 }
-		.background(ShareAnchorView(coordinator: coordinator))
-	}
-}
-
-private struct ShareAnchorView: NSViewRepresentable {
-	let coordinator: SharePickerCoordinator
-
-	func makeNSView(context _: Context) -> NSView {
-		let view = NSView()
-		coordinator.anchorView = view
-		return view
-	}
-
-	func updateNSView(_ nsView: NSView, context _: Context) {
-		coordinator.anchorView = nsView
+		.background(NSViewAnchor { coordinator.anchorView = $0 })
 	}
 }
 

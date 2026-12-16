@@ -4,10 +4,11 @@ import SnapKit
 import QuartzCore
 
 @MainActor
-private final class SidebarResizeHandleView: NSView {
+final class SidebarResizeHandleView: NSView {
 	var onResize: ((CGFloat) -> Void)?
 	var onResizeStateChanged: ((Bool) -> Void)?
-	private var dragOffset: CGFloat = 0
+	var onDoubleClick: (() -> Void)?
+	private var dragOffset: CGFloat?
 	private var isDragging = false
 
 	override var mouseDownCanMoveWindow: Bool {
@@ -19,12 +20,17 @@ private final class SidebarResizeHandleView: NSView {
 	}
 
 	override func mouseDown(with event: NSEvent) {
-		dragOffset = convert(event.locationInWindow, from: nil).x - bounds.midX
 		isDragging = false
+		if event.clickCount == 2 {
+			dragOffset = nil
+			onDoubleClick?()
+			return
+		}
+		dragOffset = convert(event.locationInWindow, from: nil).x - bounds.midX
 	}
 
 	override func mouseDragged(with event: NSEvent) {
-		guard let superview else { return }
+		guard let superview, let dragOffset else { return }
 		if !isDragging {
 			isDragging = true
 			onResizeStateChanged?(true)
@@ -33,6 +39,7 @@ private final class SidebarResizeHandleView: NSView {
 	}
 
 	override func mouseUp(with _: NSEvent) {
+		dragOffset = nil
 		guard isDragging else { return }
 		isDragging = false
 		onResizeStateChanged?(false)
@@ -40,30 +47,9 @@ private final class SidebarResizeHandleView: NSView {
 }
 
 @MainActor
-private final class HoverTrackView: NSView {
-	var onHoverChanged: ((Bool) -> Void)?
-
-	override init(frame frameRect: NSRect) {
-		super.init(frame: frameRect); installHoverTracking()
-	}
-
-	@available(*, unavailable) required init?(coder _: NSCoder) {
-		fatalError("init(coder:) is unavailable")
-	}
-
-	override func mouseEntered(with _: NSEvent) {
-		onHoverChanged?(true)
-	}
-
-	override func mouseExited(with _: NSEvent) {
-		onHoverChanged?(false)
-	}
-}
-
-@MainActor
 final class SidebarContainerController: NSObject {
-	static let minSidebarWidth: CGFloat = 210
-	static let maxSidebarWidth: CGFloat = 380
+	static let minSidebarWidth: CGFloat = 164
+	static let maxSidebarWidth: CGFloat = 500
 	static let defaultSidebarWidth: CGFloat = 228
 	static let viewportBezel: CGFloat = 10
 	static let slideDuration: CFTimeInterval = 0.20
@@ -80,7 +66,7 @@ final class SidebarContainerController: NSObject {
 	let sidebarBackground = SpaceTintBackgroundView()
 	private let sidebarContainer = HoverTrackView()
 	private let hoverEdgeStrip = HoverTrackView()
-	private let resizeHandle = SidebarResizeHandleView()
+	let resizeHandle = SidebarResizeHandleView()
 
 	private let isPrivate: Bool
 	private weak var window: NSWindow?
@@ -185,6 +171,7 @@ final class SidebarContainerController: NSObject {
 		sidebarBackground.pinEdges(to: sidebarContainer)
 		sidebarView.pinEdges(to: sidebarContainer)
 		resizeHandle.onResize = { [weak self] in self?.handleSidebarResize($0) }
+		resizeHandle.onDoubleClick = { [weak self] in self?.handleSidebarResize(Self.defaultSidebarWidth) }
 		resizeHandle.onResizeStateChanged = { [weak self] resizing in
 			guard let self else { return }
 			if resizing {

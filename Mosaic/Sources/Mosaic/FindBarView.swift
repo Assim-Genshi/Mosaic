@@ -10,10 +10,9 @@ final class FindBarView: NSView, NSTextFieldDelegate {
 	private weak var targetWebView: WKWebView?
 	private var isCaseSensitive = false
 	private var searchTask: Task<Void, Never>?
+	private let visibilityAnimation = LayerAnimationSession()
 
-	var isVisible: Bool {
-		!isHidden
-	}
+	private(set) var isVisible = false
 
 	var hasActiveSearch: Bool {
 		isVisible && !textField.stringValue.isEmpty
@@ -83,6 +82,17 @@ final class FindBarView: NSView, NSTextFieldDelegate {
 		fatalError("init(coder:) is unavailable")
 	}
 
+	override func hitTest(_ point: NSPoint) -> NSView? {
+		isVisible ? super.hitTest(point) : nil
+	}
+
+	override func viewWillMove(toWindow newWindow: NSWindow?) {
+		super.viewWillMove(toWindow: newWindow)
+		if newWindow == nil, !isVisible {
+			visibilityAnimation.finishPending()
+		}
+	}
+
 	override func layout() {
 		super.layout()
 		updateRoundedShadowPath(radius: 11)
@@ -95,7 +105,9 @@ final class FindBarView: NSView, NSTextFieldDelegate {
 
 	func present(for webView: WKWebView?) {
 		targetWebView = webView
-		isHidden = false
+		if !isVisible {
+			setVisible(true)
+		}
 		window?.focus(textField)
 		textField.currentEditor()?.selectAll(nil)
 		if !textField.stringValue.isEmpty {
@@ -107,12 +119,12 @@ final class FindBarView: NSView, NSTextFieldDelegate {
 		let previous = targetWebView
 		targetWebView = webView
 		guard previous !== webView else { return }
-		if !isHidden, let previous {
+		if isVisible, let previous {
 			Task { _ = try? await previous.find("", configuration: WKFindConfiguration()) }
 		}
 		if webView == nil {
 			dismiss()
-		} else if !isHidden, !textField.stringValue.isEmpty {
+		} else if isVisible, !textField.stringValue.isEmpty {
 			runSearch(backwards: false)
 		}
 	}
@@ -126,11 +138,21 @@ final class FindBarView: NSView, NSTextFieldDelegate {
 	}
 
 	func dismiss() {
+		guard isVisible else { return }
 		searchTask?.cancel(); searchTask = nil
-		guard !isHidden else { return }
 		clearHighlights()
-		isHidden = true
-		window?.focus(targetWebView)
+		setVisible(false)
+		if window?.focus(targetWebView) != true,
+		   let firstResponder = window?.firstResponder as? NSView,
+		   firstResponder.isDescendant(of: self)
+		{
+			window?.makeFirstResponder(nil)
+		}
+	}
+
+	private func setVisible(_ visible: Bool) {
+		isVisible = visible
+		animateSlideFade(visible: visible, offsetY: (8, 6), session: visibilityAnimation, keyPrefix: "findBar")
 	}
 
 	private func clearHighlights() {
@@ -165,6 +187,7 @@ final class FindBarView: NSView, NSTextFieldDelegate {
 	}
 
 	func controlTextDidChange(_: Notification) {
+		guard isVisible else { return }
 		runSearch(backwards: false)
 	}
 

@@ -117,7 +117,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 	private var previewSourceScreenRect: NSRect = .zero
 	private var nextThemeAnimationDuration: CFTimeInterval = 0
 	private var displayedTabID: UUID?
-	private var lastThemeHex: (String, String)?
+	private var appliedThemePalette: SpacePalette?
 	private var lastAnimatedDownloadID: Int?
 	private var autoPiPTabID: UUID?
 	private var autoPiPTimeout: Task<Void, Never>?
@@ -382,13 +382,15 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 	private func startObserving() {
 		observationTokens = [
 			observe { [weak self] in
-				guard let self, let space = self.store.activeSpace else { return }
-				let key = (space.tintHex, space.accentHex)
-				guard self.lastThemeHex.map({ $0 != key }) ?? true else { return }
-				self.lastThemeHex = key
+				guard let self else { return }
+				let palette = self.sidebarController.effectivePalette
+				guard self.appliedThemePalette != palette else {
+					self.nextThemeAnimationDuration = 0
+					return
+				}
 				let duration = self.nextThemeAnimationDuration
 				self.nextThemeAnimationDuration = 0
-				self.applySpaceThemeChrome(for: space, animatedDuration: duration)
+				self.applyThemePalette(palette, animatedDuration: duration)
 			},
 			observe { [weak self] in self?.syncDisplayedTab(self?.store.activeTabID) },
 			observe { [weak self] in
@@ -585,7 +587,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		let profileID = targetSpace?.profileID ?? source.flatMap { store.tabs[id: $0.tabID]?.profileID } ?? store.activeProfile?.id
 		let targetURL = (!isPrivate && configuration == nil ? profileID.flatMap { extensionManager?.resolveExtensionNavigationURL(url, profileID: $0) } : nil) ?? url
 		let storedURL = targetURL.isWebExtension ? targetURL.strippingFragment : targetURL
-		guard let created = store.openTab(url: storedURL, kind: kind, in: targetSpace?.id, select: select) else { return nil }
+		guard let created = store.openTab(url: storedURL, kind: kind, in: targetSpace?.id, insertAfter: source?.tabID, select: select) else { return nil }
 		let isActive = created.id == store.activeTabID
 		let session = ensureTabSession(
 			for: created, overrideURL: targetURL, activate: isActive,
@@ -870,7 +872,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 	}
 
 	private func syncViewportBackgroundColor() {
-		let color = activeWebView?.underPageBackgroundColor ?? store.activeSpace.palette.emptyViewportFill
+		let color = activeWebView?.underPageBackgroundColor ?? sidebarController.effectivePalette.emptyViewportFill
 		viewportView.setBackgroundColor(color.cgColor)
 	}
 
@@ -904,16 +906,16 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 	}
 
 	private func syncSidebarBackgroundTheme() {
-		guard let space = store.activeSpace else { return }
-		let p = space.palette
-		sidebarLayout.sidebarBackground.applyTheme(base: p.tint, accent: p.accent)
+		let p = sidebarController.effectivePalette
+		sidebarLayout.sidebarBackground.applyTheme(p)
 		CATransaction.withoutAnimation { sidebarLayout.sidebarBackground.layer?.borderColor = p.hairline.cgColor }
 	}
 
-	private func applySpaceThemeChrome(for space: Space, animatedDuration: CFTimeInterval = 0) {
-		let p = space.palette
-		loadingIndicator.applyPalette(p)
-		applyWindowTheme(tint: p.tint, accent: p.accent, extraBackgrounds: activeSidebarBackgrounds, animatedDuration: animatedDuration)
+	private func applyThemePalette(_ palette: SpacePalette, animatedDuration: CFTimeInterval = 0) {
+		guard appliedThemePalette != palette else { return }
+		appliedThemePalette = palette
+		loadingIndicator.applyPalette(palette)
+		applyWindowTheme(palette, extraBackgrounds: activeSidebarBackgrounds, animatedDuration: animatedDuration)
 	}
 
 	func prepareAnimatedThemeTransition(duration: CFTimeInterval) {
@@ -921,21 +923,16 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 	}
 
 	func previewSpaceTheme(from source: SpacePalette, to target: SpacePalette, fraction: CGFloat) {
-		let t = min(1, max(0, fraction))
-		let grain = Float((source.isDark ? 0.028 : 0.016) * (1 - t) + (target.isDark ? 0.028 : 0.016) * t)
+		appliedThemePalette = nil
 		applyWindowTheme(
-			tint: source.tint.blended(withFraction: t, of: target.tint) ?? source.tint,
-			accent: source.accent.blended(withFraction: t, of: target.accent) ?? source.accent,
-			extraBackgrounds: activeSidebarBackgrounds, grainOpacity: grain,
-			emptyViewportFill: source.emptyViewportFill.blended(withFraction: t, of: target.emptyViewportFill),
+			source.blended(toward: target, fraction: fraction),
+			extraBackgrounds: activeSidebarBackgrounds,
 			applyAppearance: false
 		)
 	}
 
 	func endSpaceThemePreview(animatedDuration: CFTimeInterval = 0) {
-		if let space = store.activeSpace {
-			applySpaceThemeChrome(for: space, animatedDuration: animatedDuration)
-		}
+		applyThemePalette(sidebarController.effectivePalette, animatedDuration: animatedDuration)
 	}
 
 	// MARK: - Site Controls, Quick Look & Downloads Drop
@@ -1165,8 +1162,8 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 			} else {
 				peek.requestDismiss()
 			}
-		} else if sidebarController.downloadsTray.isVisible {
-			sidebarController.downloadsTray.dismiss()
+		} else if sidebarController.handleEscape() {
+			return
 		} else if findBar.isVisible {
 			findBar.dismiss()
 		}
@@ -1196,17 +1193,13 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 					window?.performClose(nil)
 				}
 			case .commandPalette: presentCommandPalette(mode: .command)
-			case .reopenClosedTab: _ = store.undoLastClose()
+			case .reopenClosedTab: sidebarController.undoLastClose()
 			case .toggleSidebar:
-				sidebarController.cancelSpaceTransition()
+				sidebarController.dismissTransientUI()
 				let canAnimate = activePeek == nil && activeWebView?.isInFullscreenSession != true
 				sidebarLayout.toggle(canAnimate: canAnimate)
 			case .togglePinnedCollapsed: sidebarController.togglePinnedTabsCollapsed()
-			case .newSpace where !isPrivate: showHoverSidebar(); sidebarController.presentSpaceEditor()
-			case .editSpace where !isPrivate:
-				if let space = store.activeSpace {
-					showHoverSidebar(); sidebarController.presentSpaceEditor(editing: space)
-				}
+			case .newSpace where !isPrivate: sidebarController.presentNewSpace()
 			case .nextSpace where !isPrivate: sidebarController.transitionToAdjacentSpace(delta: 1)
 			case .previousSpace where !isPrivate: sidebarController.transitionToAdjacentSpace(delta: -1)
 			case .newFolder: sidebarController.promptNewFolder()
@@ -1233,9 +1226,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 				}
 				sidebarController.revealTabInSidebar(id)
 			case .clearToday:
-				if let sid = store.activeSpaceID {
-					store.removeTabsAfterConfirmingUnload(store.todayTabs(in: sid), partial: true, in: sid)
-				}
+				sidebarController.clearTodayTabs()
 			case .resetSpaceTabs where !isPrivate:
 				guard let spaceID = store.activeSpaceID else { return }
 				let pinned = store.tabs.elements.filter { $0.spaceID == spaceID && $0.kind == .pinned }
@@ -1317,9 +1308,9 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 				menuItem.title = store.activeSpace?.isPinnedExpanded == false ? "Expand Pinned Tabs" : "Collapse Pinned Tabs"
 				return !isPrivate && store.activeSpace != nil
 			case .newSpace, .newFolder: return !isPrivate
-			case .editSpace, .resetSpaceTabs: return !isPrivate && store.activeSpace != nil
-			case .nextSpace: return !isPrivate && store.adjacentSpace(delta: 1) != nil
-			case .previousSpace: return !isPrivate && store.adjacentSpace(delta: -1) != nil
+			case .resetSpaceTabs: return !isPrivate && !sidebarController.isCreatingSpace && store.activeSpace != nil
+			case .nextSpace: return !isPrivate && (sidebarController.isCreatingSpace ? sidebarController.canStepFromNewSpace(delta: 1) : store.adjacentSpace(delta: 1) != nil)
+			case .previousSpace: return !isPrivate && (sidebarController.isCreatingSpace || store.adjacentSpace(delta: -1) != nil)
 			case .togglePin:
 				menuItem.title = store.activeTab?.kind == .pinned ? "Unpin Tab" : "Pin Tab"
 				return !isPrivate && store.activeTab != nil

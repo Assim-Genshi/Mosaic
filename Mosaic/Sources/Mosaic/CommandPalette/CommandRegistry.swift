@@ -19,11 +19,18 @@ extension TaggedAction {
 		self.init(rawValue: tag)
 	}
 
-	func makeMenuItem(_ title: String, key: String = "", modifiers: NSEvent.ModifierFlags = [.command]) -> NSMenuItem {
+	func makeMenuItem(
+		_ title: String, key: String = "", modifiers: NSEvent.ModifierFlags = [.command],
+		symbol: String? = nil, target: AnyObject? = nil
+	) -> NSMenuItem {
 		let item = NSMenuItem(title: title, action: Self.selector, keyEquivalent: key)
 		item.tag = rawValue
+		item.target = target
 		if !key.isEmpty {
 			item.keyEquivalentModifierMask = modifiers
+		}
+		if let symbol {
+			item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
 		}
 		return item
 	}
@@ -49,7 +56,7 @@ enum PageAction: Int, TaggedAction {
 enum MainAction: Int, TaggedAction {
 	case newTab, closeTab, commandPalette, reopenClosedTab
 	case toggleSidebar, togglePinnedCollapsed
-	case newSpace, editSpace, nextSpace, previousSpace
+	case newSpace, nextSpace, previousSpace
 	case newFolder, togglePin, toggleFavorite, toggleMute
 	case nextTab, previousTab, revealTab, clearToday, resetSpaceTabs
 	case sleepTab, toggleAdblock, updateAdblock
@@ -62,7 +69,7 @@ enum MainAction: Int, TaggedAction {
 enum AppAction: Int, TaggedAction {
 	case newPrivateWindow, newMosaicLite, newProfile
 	case smartUndo, showHistory, clearHistory, toggleStayOnTop, showDownloads
-	case openChromeWebStore, showExtensionsSettings, showSettings, importBrowserData, checkForUpdates, showMainWindow
+	case openChromeWebStore, showExtensionsSettings, showProfilesSettings, showSettings, importBrowserData, checkForUpdates, showMainWindow
 
 	static var selector: Selector {
 		#selector(MosaicAppDelegate.performAppAction(_:))

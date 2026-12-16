@@ -501,14 +501,23 @@ final class BrowserStore {
 	}
 
 	@discardableResult
-	func createSpace(name: String, iconName: String = "✨", theme: SpaceTheme = .graphite, profileID: Profile.ID? = nil) -> Space? {
+	func createSpace(
+		name: String, iconName: String = "🌐", theme: SpaceTheme = .default,
+		profileID: Profile.ID? = nil, insertAfter afterSpaceID: Space.ID? = nil
+	) -> Space? {
 		guard let targetProfileID = profileID ?? activeProfile?.id else { return nil }
+		let insertIndex = afterSpaceID.flatMap { spaces.index(id: $0).map { $0 + 1 } } ?? spaces.count
 		let space = Space(
 			id: uuid(), profileID: targetProfileID, name: name.nonEmptyTrimmed ?? "Space", iconName: iconName,
-			tintHex: theme.tintHex, accentHex: theme.accentHex, sortOrder: nextSortOrder(in: spaces.map(\.sortOrder))
+			tintHex: theme.tintHex, accentHex: theme.accentHex, gradientHexes: theme.encodedGradientHexes,
+			sortOrder: insertIndex
 		)
-		spaces.append(space)
-		writeDB { try Space.insert { space }.execute($0) }
+		spaces.insert(space, at: insertIndex)
+		let shifted = normalizeSpaceSortOrders(excluding: space.id)
+		writeDB { db in
+			try Space.insert { space }.execute(db)
+			try Self.persistSpaceSortOrders(shifted, in: db)
+		}
 		selectSpace(space.id)
 		return space
 	}
@@ -527,7 +536,9 @@ final class BrowserStore {
 			space.iconName = iconName
 		}
 		if let theme {
-			space.tintHex = theme.tintHex; space.accentHex = theme.accentHex
+			space.tintHex = theme.tintHex
+			space.accentHex = theme.accentHex
+			space.gradientHexes = theme.encodedGradientHexes
 		}
 		if let profileID, profiles[id: profileID] != nil, profileID != oldProfileID {
 			space.profileID = profileID
@@ -557,6 +568,32 @@ final class BrowserStore {
 		space.isPinnedExpanded = isExpanded
 		spaces[id: spaceID] = space
 		writeDB { try Space.find(spaceID).update { $0.isPinnedExpanded = #bind(isExpanded) }.execute($0) }
+	}
+
+	@discardableResult
+	func moveSpace(_ spaceID: Space.ID, to destinationIndex: Int) -> Bool {
+		guard !isPrivate, let fromIndex = spaces.index(id: spaceID) else { return false }
+		let clamped = min(max(0, destinationIndex), spaces.count - 1)
+		guard fromIndex != clamped else { return false }
+		let moved = spaces.remove(at: fromIndex)
+		spaces.insert(moved, at: clamped)
+		let changed = normalizeSpaceSortOrders()
+		writeDB { try Self.persistSpaceSortOrders(changed, in: $0) }
+		return true
+	}
+
+	private func normalizeSpaceSortOrders(excluding excludedID: Space.ID? = nil) -> [(Space.ID, Int)] {
+		spaces.indices.compactMap { i in
+			guard spaces[i].sortOrder != i else { return nil }
+			spaces[i].sortOrder = i
+			return spaces[i].id == excludedID ? nil : (spaces[i].id, i)
+		}
+	}
+
+	private static func persistSpaceSortOrders(_ updates: [(Space.ID, Int)], in db: Database) throws {
+		for (id, order) in updates {
+			try Space.find(id).update { $0.sortOrder = #bind(order) }.execute(db)
+		}
 	}
 
 	func deleteSpace(_ spaceID: Space.ID) {
@@ -736,11 +773,19 @@ final class BrowserStore {
 		confirmUnloadTabs(tabIDs, partial, commit)
 	}
 
-	func removeTabsAfterConfirmingUnload(_ records: [TabRecord], partial: Bool = false, in spaceID: Space.ID? = nil) {
+	func removeTabsAfterConfirmingUnload(
+		_ records: [TabRecord], partial: Bool = false, in spaceID: Space.ID? = nil,
+		willRemove: (@MainActor ([TabRecord]) -> Void)? = nil,
+		didRemove: (@MainActor ([UUID]) -> Void)? = nil
+	) {
 		let ids = records.map(\.id)
 		guardUnload(of: ids, partial: partial) { [weak self] allowed in
 			guard let self else { return }
-			_ = self.removeTabs(ids.filter(allowed.contains).compactMap { self.tabs[id: $0] }, pushUndo: true, in: spaceID)
+			let targets = ids.filter(allowed.contains).compactMap { self.tabs[id: $0] }
+			guard !targets.isEmpty else { return }
+			willRemove?(targets)
+			let removed = self.removeTabs(targets, pushUndo: true, in: spaceID)
+			didRemove?(removed)
 		}
 	}
 

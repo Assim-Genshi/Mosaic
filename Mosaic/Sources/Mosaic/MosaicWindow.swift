@@ -60,16 +60,16 @@ final class ConcentricViewportView: NSView {
 	}
 
 	func setBackgroundColor(_ color: CGColor, animatedDuration: CFTimeInterval = 0) {
-		guard let layer = contentView.layer, layer.backgroundColor != color else { return }
-		let apply = { layer.backgroundColor = color }
-		if animatedDuration > 0 {
-			CATransaction.begin()
-			CATransaction.setAnimationDuration(animatedDuration)
-			CATransaction.setAnimationTimingFunction(.mosaicEaseOut)
-			apply()
-			CATransaction.commit()
+		guard let layer = contentView.layer else { return }
+		let hasAnimation = layer.animation(forKey: "viewportBg") != nil
+		guard hasAnimation || layer.backgroundColor != color else { return }
+		if animatedDuration > 0, layer.backgroundColor != nil {
+			layer.animate("backgroundColor", to: color, duration: animatedDuration, timing: .mosaicEaseOut, key: "viewportBg")
 		} else {
-			CATransaction.withoutAnimation(apply)
+			CATransaction.withoutAnimation {
+				layer.removeAnimation(forKey: "viewportBg")
+				layer.backgroundColor = color
+			}
 		}
 	}
 }
@@ -96,8 +96,8 @@ final class SpaceTintBackgroundView: NSView {
 
 	var onLayout: (() -> Void)?
 
-	private let gradientLayer = CAGradientLayer()
-	private let grainLayer = CALayer()
+	let gradientLayer = CAGradientLayer()
+	let grainLayer = CALayer()
 
 	override init(frame frameRect: NSRect) {
 		super.init(frame: frameRect)
@@ -126,22 +126,19 @@ final class SpaceTintBackgroundView: NSView {
 		onLayout?()
 	}
 
-	func applyTheme(base: NSColor, accent: NSColor, grainOpacity: Float? = nil, animatedDuration: CFTimeInterval = 0) {
-		let opacity = grainOpacity ?? (base.isDarkTint ? 0.028 : 0.016)
-		let saturation = accent.usingColorSpace(.sRGB)?.saturationComponent ?? 0
-		let blended = saturation < 0.08 ? base : (base.blended(withFraction: 0.04, of: accent) ?? base)
-		let apply = {
-			self.gradientLayer.colors = [blended.cgColor, base.cgColor]
-			self.grainLayer.opacity = opacity
-		}
-		if animatedDuration > 0 {
-			CATransaction.begin()
-			CATransaction.setAnimationDuration(animatedDuration)
-			CATransaction.setAnimationTimingFunction(.mosaicEaseOut)
-			apply()
-			CATransaction.commit()
+	func applyTheme(_ palette: SpacePalette, animatedDuration: CFTimeInterval = 0) {
+		let colors = palette.gradientStops.map(\.cgColor)
+		let opacity = palette.grainOpacity
+		if animatedDuration > 0, gradientLayer.colors != nil {
+			gradientLayer.animate("colors", to: colors, duration: animatedDuration, timing: .mosaicEaseOut, key: "themeColors")
+			grainLayer.animate("opacity", to: opacity, duration: animatedDuration, timing: .mosaicEaseOut, key: "themeGrain")
 		} else {
-			CATransaction.withoutAnimation(apply)
+			CATransaction.withoutAnimation {
+				gradientLayer.removeAnimation(forKey: "themeColors")
+				grainLayer.removeAnimation(forKey: "themeGrain")
+				gradientLayer.colors = colors
+				grainLayer.opacity = opacity
+			}
 		}
 	}
 }
@@ -258,18 +255,18 @@ extension NSColor {
 		(dark ? NSColor.white : NSColor.black).withAlphaComponent(alpha)
 	}
 
-	@MainActor
-	func applyAppearance(to window: NSWindow?) {
-		let target: NSAppearance.Name = isDarkTint ? .darkAqua : .aqua
-		if window?.appearance?.name != target {
-			window?.appearance = NSAppearance(named: target)
-		}
+	fileprivate func mixedSRGB(withFraction fraction: CGFloat, of other: NSColor) -> NSColor {
+		let base = usingColorSpace(.sRGB) ?? self
+		let target = other.usingColorSpace(.sRGB) ?? other
+		return base.blended(withFraction: fraction, of: target)?.usingColorSpace(.sRGB) ?? base
 	}
 }
 
 struct SpacePalette: Equatable {
 	let tint: NSColor
 	let accent: NSColor
+	let gradientStops: [NSColor]
+	let grainOpacity: Float
 	let isDark: Bool
 	let primaryText: NSColor
 	let secondaryText: NSColor
@@ -280,11 +277,47 @@ struct SpacePalette: Equatable {
 	let pillHoverFill: NSColor
 	let emptyViewportFill: NSColor
 
-	init(tint: NSColor, accent: NSColor = NSColor(mosaicHex: SpaceTheme.graphite.accentHex)) {
-		self.tint = tint
-		self.accent = accent
-		let dark = tint.isDarkTint
+	var appearanceName: NSAppearance.Name {
+		isDark ? .darkAqua : .aqua
+	}
+
+	var appearance: NSAppearance? {
+		NSAppearance(named: appearanceName)
+	}
+
+	@MainActor
+	func applyAppearance(to window: NSWindow?) {
+		if window?.appearance?.name != appearanceName {
+			window?.appearance = appearance
+		}
+	}
+
+	init(
+		tint: NSColor,
+		accent: NSColor = NSColor(mosaicHex: SpaceTheme.default.accentHex),
+		gradientStops rawStops: [NSColor] = [],
+		grainOpacity: Float? = nil,
+		emptyViewportFill: NSColor? = nil
+	) {
+		let baseSRGB = tint.usingColorSpace(.sRGB) ?? tint
+		let accentSRGB = accent.usingColorSpace(.sRGB) ?? accent
+		let stops: [NSColor]
+		if rawStops.count >= 2 {
+			let sampled = SpaceTheme.sampledRGBStops(rawStops.map { $0.usingColorSpace(.sRGB) ?? $0 })
+			stops = sampled.count == 2
+				? [sampled[0], sampled[0].mixedSRGB(withFraction: 0.5, of: sampled[1]), sampled[1]]
+				: sampled
+		} else {
+			let topLeft = accentSRGB.saturationComponent < 0.08 ? baseSRGB : baseSRGB.mixedSRGB(withFraction: 0.04, of: accentSRGB)
+			stops = [topLeft, topLeft.mixedSRGB(withFraction: 0.5, of: baseSRGB), baseSRGB]
+		}
+		let averageTint = rawStops.count >= 2 ? Self.averageSRGB(of: stops) : baseSRGB
+		self.tint = averageTint
+		self.accent = accentSRGB
+		self.gradientStops = stops
+		let dark = averageTint.isDarkTint
 		isDark = dark
+		self.grainOpacity = grainOpacity ?? (dark ? 0.028 : 0.016)
 		primaryText = NSColor.color(alpha: dark ? 0.92 : 0.88, dark: dark)
 		secondaryText = NSColor.color(alpha: dark ? 0.56 : 0.52, dark: dark)
 		pillFill = NSColor.color(alpha: 0.06, dark: dark)
@@ -292,33 +325,63 @@ struct SpacePalette: Equatable {
 		hoverFill = NSColor.color(alpha: dark ? 0.09 : 0.06, dark: dark)
 		hairline = NSColor.color(alpha: 0.08, dark: dark)
 		pillHoverFill = NSColor.color(alpha: dark ? 0.14 : 0.10, dark: dark)
-		emptyViewportFill = Self.emptyViewportFill(for: tint)
+		self.emptyViewportFill = emptyViewportFill ?? Self.emptyViewportFill(for: averageTint)
+	}
+
+	private static func averageSRGB(of colors: [NSColor]) -> NSColor {
+		guard !colors.isEmpty else { return NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1) }
+		let count = CGFloat(colors.count)
+		let sum = colors.reduce((r: CGFloat(0), g: CGFloat(0), b: CGFloat(0))) { acc, color in
+			let srgb = color.usingColorSpace(.sRGB) ?? color
+			return (acc.r + srgb.redComponent, acc.g + srgb.greenComponent, acc.b + srgb.blueComponent)
+		}
+		return NSColor(srgbRed: sum.r / count, green: sum.g / count, blue: sum.b / count, alpha: 1)
 	}
 
 	static func emptyViewportFill(for tint: NSColor) -> NSColor {
-		let white = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
-		return tint.blended(withFraction: tint.isDarkTint ? 0.10 : 0.45, of: white) ?? tint
+		let base = tint.usingColorSpace(.sRGB) ?? tint
+		return base.mixedSRGB(withFraction: base.isDarkTint ? 0.10 : 0.45, of: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
 	}
 
-	init(tintHex: String, accentHex: String = SpaceTheme.graphite.accentHex) {
-		self.init(tint: NSColor(mosaicHex: tintHex), accent: NSColor(mosaicHex: accentHex))
+	init(tintHex: String, accentHex: String = SpaceTheme.default.accentHex, gradientHexes: [String] = []) {
+		self.init(
+			tint: NSColor(mosaicHex: tintHex),
+			accent: NSColor(mosaicHex: accentHex),
+			gradientStops: gradientHexes.map { NSColor(mosaicHex: $0) }
+		)
+	}
+
+	init(theme: SpaceTheme) {
+		self.init(tintHex: theme.tintHex, accentHex: theme.accentHex, gradientHexes: theme.gradientHexes)
+	}
+
+	func blended(toward target: SpacePalette, fraction: CGFloat) -> SpacePalette {
+		let t = min(1, max(0, fraction))
+		let stops = zip(gradientStops, target.gradientStops).map { $0.mixedSRGB(withFraction: t, of: $1) }
+		return SpacePalette(
+			tint: stops[0],
+			accent: accent.mixedSRGB(withFraction: t, of: target.accent),
+			gradientStops: stops,
+			grainOpacity: grainOpacity * Float(1 - t) + target.grainOpacity * Float(t),
+			emptyViewportFill: emptyViewportFill.mixedSRGB(withFraction: t, of: target.emptyViewportFill)
+		)
 	}
 
 	func overlay(dark: CGFloat, light: CGFloat) -> NSColor {
 		NSColor.color(alpha: isDark ? dark : light, dark: isDark)
 	}
 
-	static let defaultGraphite = SpacePalette(tintHex: SpaceTheme.graphite.tintHex, accentHex: SpaceTheme.graphite.accentHex)
+	static let `default` = SpacePalette(theme: .default)
 }
 
 extension Space {
 	var palette: SpacePalette {
-		SpacePalette(tintHex: tintHex, accentHex: accentHex)
+		SpacePalette(theme: theme)
 	}
 }
 
 extension Space? {
 	var palette: SpacePalette {
-		self?.palette ?? .defaultGraphite
+		self?.palette ?? .default
 	}
 }

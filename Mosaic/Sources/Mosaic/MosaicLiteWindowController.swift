@@ -30,8 +30,7 @@ final class MosaicLiteWindowController: AuxiliaryBrowserWindowController, NSPopo
 	private struct ThemeKey: Equatable {
 		let spaceID: UUID?
 		let name: String
-		let tintHex: String
-		let accentHex: String
+		let theme: SpaceTheme
 		let hasMultipleSpaces: Bool
 	}
 
@@ -40,7 +39,7 @@ final class MosaicLiteWindowController: AuxiliaryBrowserWindowController, NSPopo
 	private var spacesObservation: ObserveToken?
 	private var extensionsObservation: ObserveToken?
 	private var lastThemeKey: ThemeKey?
-	private var currentPalette: SpacePalette = .defaultGraphite
+	private var currentPalette: SpacePalette = .default
 	private var needsInitialCommandBar = false
 	private var activePopover: (popover: NSPopover, kind: ActivePopoverKind)?
 	private var topBarAligner = TrafficLightBarAligner(initialTop: 10, initialLeading: 92)
@@ -248,15 +247,14 @@ final class MosaicLiteWindowController: AuxiliaryBrowserWindowController, NSPopo
 		let key = ThemeKey(
 			spaceID: space?.id,
 			name: space?.name ?? "Mosaic",
-			tintHex: space?.tintHex ?? SpaceTheme.graphite.tintHex,
-			accentHex: space?.accentHex ?? SpaceTheme.graphite.accentHex,
+			theme: space?.theme ?? .default,
 			hasMultipleSpaces: store.spaces.count > 1
 		)
 		guard lastThemeKey != key else { return }
 		lastThemeKey = key
 		let palette = space.palette
 		currentPalette = palette
-		applyWindowTheme(tint: palette.tint, accent: palette.accent)
+		applyWindowTheme(palette)
 		loadingIndicator.applyPalette(palette)
 		for btn in [backButton, extensionsButton, copyButton, spaceMenuButton] {
 			btn.contentTintColor = palette.secondaryText

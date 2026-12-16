@@ -33,7 +33,7 @@ final class AddressBarLabelView: NSView {
 
 	private weak var boundWebView: MosaicWebView?
 	private var translationObservation: ObserveToken?
-	private var currentPalette: SpacePalette = .defaultGraphite
+	private var currentPalette: SpacePalette = .default
 	private var isPlaceholder = false
 	private var currentState: PageTranslationState = .none
 	private var statusTitle = ""

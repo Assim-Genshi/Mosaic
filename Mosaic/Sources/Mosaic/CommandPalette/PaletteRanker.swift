@@ -20,6 +20,21 @@ enum PaletteItemKind: Equatable, Sendable {
 		}
 	}
 
+	var isOpenURL: Bool {
+		if case .openURL = self {
+			true
+		} else {
+			false
+		}
+	}
+
+	var isSearchOrNavigation: Bool {
+		switch self {
+			case .search, .openURL: true
+			case .reloadCurrentTab, .switchToTab, .openExternalApp, .command: false
+		}
+	}
+
 	func targetKey(searchEngineID: String) -> String? {
 		switch self {
 			case let .switchToTab(tabID): "tab:\(tabID.uuidString)"
@@ -85,6 +100,7 @@ enum PaletteRanker: Sendable {
 	private static let missingPosition = 30.0
 	private static let missingMostVisitedPosition = 20.0
 	private static let missingNavigationAgeSeconds = 60.0 * 86400.0
+	private static let staleTabAgeSeconds = 7.0 * 86400.0
 	private static let selectionPromotionWindowSeconds = 86400.0
 
 	static func fullURLIdentity(_ raw: String) -> String {
@@ -220,6 +236,7 @@ enum PaletteRanker: Sendable {
 		var saveLevel: Double = 8
 		var customTitleStartsWithQuery = false
 		var tabNavigatedWithinHour = false
+		var isStaleNonVisibleTab = false
 
 		var fuzzyConfidence: Double {
 			max(urlMatch?.fuzzyConfidence ?? 0, titleMatch?.fuzzyConfidence ?? 0)
@@ -322,6 +339,7 @@ enum PaletteRanker: Sendable {
 		var candidates: [Candidate] = bestTabByURL.map { key, entry in
 			let history = historyByURL[key]
 			let navDate = [entry.tab.lastNavigatedAt, history?.visitedAt].compactMap(\.self).max()
+			let tabNavAge = entry.tab.lastNavigatedAt.map { max(0, context.now.timeIntervalSince($0)) }
 			return Candidate(
 				item: context.tabItem(entry.tab, url: entry.url),
 				resultType: 101,
@@ -335,7 +353,8 @@ enum PaletteRanker: Sendable {
 				secondsSinceLastNavigation: navDate.map { max(0, context.now.timeIntervalSince($0)) } ?? missingNavigationAgeSeconds,
 				saveLevel: (entry.tab.kind == .pinned || entry.tab.kind == .favorite) ? 1 : 8,
 				customTitleStartsWithQuery: entry.customPrefix,
-				tabNavigatedWithinHour: entry.tab.lastNavigatedAt.map { max(0, context.now.timeIntervalSince($0)) < 3600 } ?? false
+				tabNavigatedWithinHour: tabNavAge.map { $0 < 3600 } ?? false,
+				isStaleNonVisibleTab: entry.tab.id != context.originTabID && (tabNavAge.map { $0 > staleTabAgeSeconds } ?? false)
 			)
 		}
 
@@ -343,6 +362,7 @@ enum PaletteRanker: Sendable {
 		var seenSearches: Set<String> = []
 		let literalURL = URLResolver.directURL(for: query)
 		var literalKey: String?
+		var literalSearchID: String?
 		if let literalURL {
 			let key = fullURLIdentity(url: literalURL)
 			literalKey = key
@@ -366,8 +386,10 @@ enum PaletteRanker: Sendable {
 			}
 		} else if let searchURL = context.searchEngine.searchURL(for: query) {
 			seenSearches.insert(lowered)
+			let id = "search-\(lowered)"
+			literalSearchID = id
 			candidates.append(Candidate(
-				item: PaletteItem(id: "search-\(lowered)", title: query, kind: .search(text: query, url: searchURL)),
+				item: PaletteItem(id: id, title: query, kind: .search(text: query, url: searchURL)),
 				resultType: 100
 			))
 		}
@@ -426,8 +448,12 @@ enum PaletteRanker: Sendable {
 			}
 			boost(c.customTitleStartsWithQuery, 3, 15)
 			boost(c.tabNavigatedWithinHour, 3, 15)
-			boost(c.urlKey != nil && c.urlKey == literalKey, 15, 40)
-			boost(querySiteRootDomain != nil && c.url.flatMap(siteRootBaseDomain) == querySiteRootDomain, 15, 100)
+			let isExactBaseDomain = c.item.kind.isOpenURL
+				&& querySiteRootDomain != nil
+				&& c.url.flatMap(siteRootBaseDomain) == querySiteRootDomain
+			let isExactURL = !isExactBaseDomain && c.urlKey != nil && c.urlKey == literalKey
+			boost(isExactURL, 3, 40)
+			boost(isExactBaseDomain, 15, 100)
 			boost(c.url != nil && c.fuzzyConfidence > 0.8, 15, 100)
 			return (c, sum / weight)
 		}.sorted { lhs, rhs in
@@ -440,32 +466,46 @@ enum PaletteRanker: Sendable {
 			return lhs.candidate.item.id < rhs.candidate.item.id
 		}
 
-		// 6. Promote last accepted result for this query within 24 hours (unless origin tab)
+		// 6. Select Row 0 before truncation using ascending precedence:
+		//    1) Non-command default: pinned literal URL, else strong tab/history match or literal web search;
+		//       if that places a stale (> 7d) non-visible tab at Row 0 followed by search/navigation, swap them.
+		//    2) Last accepted result for this query within 24 hours (unless origin tab)
+		//    3) Pinned literal URL in ⌘L (explicit scheme or no open tab at that exact URL)
+		let shouldPinLiteralURL = literalKey.map { URLResolver.hasExplicitScheme(lowered) || bestTabByURL[$0] == nil } ?? false
+		func promote(_ index: Int?) {
+			if let index, index > 0 {
+				scored.insert(scored.remove(at: index), at: 0)
+			}
+		}
+		func pinnedLiteralURLIndex() -> Int? {
+			guard shouldPinLiteralURL, let literalKey else { return nil }
+			return scored.firstIndex { $0.candidate.item.kind.isOpenURL && $0.candidate.urlKey == literalKey }
+		}
+
+		if context.mode != .command {
+			if let idx = pinnedLiteralURLIndex() {
+				promote(idx)
+			} else if let literalSearchID {
+				promote(
+					scored.firstIndex { isStrongMatch($0.candidate) }
+						?? scored.firstIndex { $0.candidate.item.id == literalSearchID }
+				)
+			}
+			if scored.count >= 2, scored[0].candidate.isStaleNonVisibleTab, scored[1].candidate.item.kind.isSearchOrNavigation {
+				scored.swapAt(0, 1)
+			}
+		}
 		if !context.isPrivate,
 		   let previous = context.previousSelection,
 		   previous.id.query == lowered,
 		   (0...selectionPromotionWindowSeconds).contains(context.now.timeIntervalSince(previous.selectedAt)),
-		   let matchIndex = scored.firstIndex(where: { candidateTargetKey($0.candidate, searchEngineID: context.searchEngine.id) == previous.targetKey }),
-		   matchIndex > 0,
-		   scored[matchIndex].candidate.item.kind != context.originTabID.map(PaletteItemKind.switchToTab)
+		   let idx = scored.firstIndex(where: { candidateTargetKey($0.candidate, searchEngineID: context.searchEngine.id) == previous.targetKey }),
+		   scored[idx].candidate.item.kind != context.originTabID.map(PaletteItemKind.switchToTab)
 		{
-			scored.insert(scored.remove(at: matchIndex), at: 0)
+			promote(idx)
 		}
-
-		// 7. When editing or entering a URL in ⌘L, keep that URL at row 0 unless an existing tab
-		//    already matches an unschemed bare address (e.g. typing "github.com" to switch tabs).
-		if context.mode == .openLocation, let literalKey,
-		   URLResolver.hasExplicitScheme(lowered) || bestTabByURL[literalKey] == nil,
-		   let idx = scored.firstIndex(where: {
-		   	if case .openURL = $0.candidate.item.kind {
-		   		$0.candidate.urlKey == literalKey
-		   	} else {
-		   		false
-		   	}
-		   }),
-		   idx > 0
-		{
-			scored.insert(scored.remove(at: idx), at: 0)
+		if context.mode == .openLocation {
+			promote(pinnedLiteralURLIndex())
 		}
 
 		var items = scored.map(\.candidate.item)
@@ -477,7 +517,30 @@ enum PaletteRanker: Sendable {
 			items.insert(.command(CommandRegistry.showHistory), at: index)
 		}
 
+		// 7. Never let truncation drop the literal search result.
+		if context.mode != .command, let literalSearchID, limit > 1,
+		   let searchIdx = items.firstIndex(where: { $0.id == literalSearchID }),
+		   searchIdx >= limit
+		{
+			let searchItem = items.remove(at: searchIdx)
+			let replaceIndex = if limit >= 3, items[limit - 1].kind == .command(CommandRegistry.showHistory) {
+				limit - 2
+			} else {
+				limit - 1
+			}
+			items[replaceIndex] = searchItem
+		}
+
 		return Array(items.prefix(limit))
+	}
+
+	private static func isStrongMatch(_ candidate: Candidate) -> Bool {
+		switch candidate.item.kind {
+			case .switchToTab, .openURL:
+				candidate.fuzzyConfidence > 0.8 || candidate.customTitleStartsWithQuery
+			case .reloadCurrentTab, .openExternalApp, .search, .command:
+				false
+		}
 	}
 
 	private static func candidateTargetKey(_ candidate: Candidate, searchEngineID: String) -> String? {

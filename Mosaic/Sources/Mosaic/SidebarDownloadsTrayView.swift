@@ -24,7 +24,7 @@ final class SidebarDownloadsTrayView: NSView {
 	private let hoverContainer = ClickableView()
 	let rowsStack = NSStackView.make(.vertical, spacing: 4, alignment: .leading)
 	private let emptyLabel = NSTextField(labelWithString: "No recent downloads")
-	private var palette: SpacePalette = .defaultGraphite
+	private var palette: SpacePalette = .default
 
 	private(set) var isVisible = false
 	private var isMenuOpen = false
@@ -67,10 +67,10 @@ final class SidebarDownloadsTrayView: NSView {
 			}
 		}
 		anchorGlyph.image = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: "Downloads")?
-			.withSymbolConfiguration(.init(pointSize: 14, weight: .medium))
+			.withSymbolConfiguration(.init(pointSize: 15, weight: .medium))
 		anchorContainer.addSubview(anchorGlyph)
 		anchorGlyph.snp.makeConstraints { $0.center.equalToSuperview() }
-		anchorContainer.snp.makeConstraints { $0.size.equalTo(28) }
+		anchorContainer.snp.makeConstraints { $0.size.equalTo(32) }
 
 		scrimLayer.startPoint = CGPoint(x: 0.5, y: 1)
 		scrimLayer.endPoint = CGPoint(x: 0.5, y: 0)
@@ -125,7 +125,7 @@ final class SidebarDownloadsTrayView: NSView {
 
 	func bounceAnchor() {
 		guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, let layer = anchorContainer.layer else { return }
-		let down: CGFloat = layer.isGeometryFlipped ? 1 : -1
+		let down = layer.verticalDirection
 		layer.animateKeyframes(
 			"transform.translation.y", values: [0, 5.0 * down, -1.5 * down, 0.5 * down, 0],
 			keyTimes: [0, 0.28, 0.62, 0.84, 1.0], duration: 0.34,
@@ -410,7 +410,7 @@ private final class DownloadTrayRowView: ClickableView, NSDraggingSource {
 	private let titleLabel = NSTextField(labelWithString: "")
 	private let subtitleLabel = NSTextField(labelWithString: "")
 	fileprivate private(set) var entry: DownloadManager.RecentDownloadEntry?
-	private var palette: SpacePalette = .defaultGraphite
+	private var palette: SpacePalette = .default
 	private var isMenuOpen = false
 	private var loadedIconKey: String?
 	private var thumbnailTask: Task<Void, Never>?

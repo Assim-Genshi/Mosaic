@@ -20,8 +20,9 @@ struct Space: Identifiable, Equatable, Hashable, Sendable {
 	var profileID: Profile.ID
 	var name: String
 	var iconName = "✨"
-	var tintHex = SpaceTheme.graphite.tintHex
-	var accentHex = SpaceTheme.graphite.accentHex
+	var tintHex = SpaceTheme.default.tintHex
+	var accentHex = SpaceTheme.default.accentHex
+	var gradientHexes: String?
 	var sortOrder = 0
 	var activeTabID: UUID?
 	var isPinnedExpanded = true

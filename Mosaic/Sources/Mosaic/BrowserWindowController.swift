@@ -97,7 +97,13 @@ class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMenuItemV
 		return false
 	}
 
-	func showToast(_ title: String, shareURL: URL? = nil, dwell: Duration? = ToastView.dwellDuration) {
+	@discardableResult
+	func showToast(_ title: String, shareURL: URL? = nil, dwell: Duration? = ToastView.dwellDuration) -> UUID {
+		showToast([.text(title)], shareURL: shareURL, dwell: dwell)
+	}
+
+	@discardableResult
+	func showToast(_ segments: [ToastSegment], shareURL: URL? = nil, dwell: Duration? = ToastView.dwellDuration) -> UUID {
 		let view = toastView ?? {
 			let toast = ToastView()
 			backgroundView.addSubview(toast)
@@ -105,11 +111,11 @@ class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMenuItemV
 			toastView = toast
 			return toast
 		}()
-		view.show(title, shareURL: shareURL, dwell: dwell)
+		return view.show(segments, shareURL: shareURL, dwell: dwell)
 	}
 
-	func dismissToast(animated: Bool = false) {
-		toastView?.dismiss(animated: animated)
+	func dismissToast(animated: Bool = false, token: UUID? = nil) {
+		toastView?.dismiss(animated: animated, token: token)
 	}
 
 	var isCommandPaletteVisible: Bool {
@@ -157,28 +163,25 @@ class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMenuItemV
 	}
 
 	func applyWindowTheme(
-		tint: NSColor, accent: NSColor, extraBackgrounds: [SpaceTintBackgroundView] = [],
-		grainOpacity: Float? = nil, emptyViewportFill: NSColor? = nil,
+		_ palette: SpacePalette, extraBackgrounds: [SpaceTintBackgroundView] = [],
 		animatedDuration: CFTimeInterval = 0, applyAppearance: Bool = true
 	) {
 		for bg in [backgroundView] + extraBackgrounds {
-			bg.applyTheme(base: tint, accent: accent, grainOpacity: grainOpacity, animatedDuration: animatedDuration)
+			bg.applyTheme(palette, animatedDuration: animatedDuration)
 		}
 		CATransaction.withoutAnimation {
-			let dark = tint.isDarkTint
-			let hairline = NSColor.color(alpha: 0.08, dark: dark).cgColor
-			viewportView.applyChrome(borderColor: hairline, isDark: dark)
+			let hairline = palette.hairline.cgColor
+			viewportView.applyChrome(borderColor: hairline, isDark: palette.isDark)
 			for extra in extraBackgrounds {
 				extra.layer?.borderColor = hairline
 			}
 		}
 		if activeTargetWebView == nil {
-			let fill = emptyViewportFill ?? SpacePalette.emptyViewportFill(for: tint)
-			viewportView.setBackgroundColor(fill.cgColor, animatedDuration: animatedDuration)
+			viewportView.setBackgroundColor(palette.emptyViewportFill.cgColor, animatedDuration: animatedDuration)
 		}
-		pageOverlay.applyPalette(SpacePalette(tint: tint, accent: accent))
+		pageOverlay.applyPalette(palette)
 		if applyAppearance {
-			tint.applyAppearance(to: window)
+			palette.applyAppearance(to: window)
 		}
 	}
 

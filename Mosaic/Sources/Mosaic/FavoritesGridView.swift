@@ -15,7 +15,7 @@ final class FavoritesGridView: NSView {
 	private var columnsCount = 2
 	private var isDragActive = false
 	private var isDropTargeted = false
-	private var lastPalette: SpacePalette = .defaultGraphite
+	private var lastPalette: SpacePalette = .default
 
 	override init(frame frameRect: NSRect) {
 		super.init(frame: frameRect)
@@ -162,7 +162,7 @@ private final class FavoriteTileButton: ClickableView, NSDraggingSource {
 	}
 
 	private var isSelected = false
-	private var palette: SpacePalette = .defaultGraphite
+	private var palette: SpacePalette = .default
 	private var lastRenderState: RenderState?
 
 	init(tabID: UUID, allowsDragging: Bool) {

@@ -26,13 +26,16 @@ struct ArcImportCoreTests {
 		])
 		expectNoDifference(personal.spaces.map(\.name), ["Home", "Reading"])
 		expectNoDifference(personal.spaces.map(\.iconName), ["🏠", "📚"])
+		let brandCoral = SpaceTheme.presetPages[0].presets[3]
+		let analogousCoral = SpaceTheme.presetPages[1].presets[3]
 		#expect(personal.spaces[0].theme.tintHex == "#323131" && personal.spaces[0].theme.accentHex == "#999696")
-		#expect(personal.spaces[1].theme.tintHex == "#514056" && personal.spaces[1].theme.accentHex == "#A791AE")
-		#expect(SpaceTheme.resolve(tintHex: "#514056", accentHex: "#A791AE") == personal.spaces[1].theme)
-		#expect(SpaceTheme.resolve(tintHex: SpaceTheme.ocean.tintHex, accentHex: SpaceTheme.ocean.accentHex) == .ocean)
-		#expect(SpaceTheme.resolve(tintHex: SpaceTheme.ocean.tintHex) == .ocean)
-		#expect(SpaceTheme.resolve(tintHex: "162936") == .ocean)
-		#expect(SpaceTheme.resolve(tintHex: "not-a-hex") == .graphite)
+		#expect(personal.spaces[1].theme.tintHex == "#514056" && personal.spaces[1].theme.accentHex == "#A791AE" && personal.spaces[1].theme.gradientHexes == ["#514056", "#583F4E"])
+		#expect(SpaceTheme.resolve(tintHex: "#514056", accentHex: "#A791AE", gradientHexes: ["#514056", "#583F4E"]) == personal.spaces[1].theme)
+		#expect(SpaceTheme.resolve(tintHex: brandCoral.tintHex, accentHex: brandCoral.accentHex) == brandCoral)
+		#expect(SpaceTheme.resolve(tintHex: brandCoral.tintHex) == brandCoral)
+		#expect(SpaceTheme.resolve(tintHex: "f25e6b") == brandCoral)
+		#expect(SpaceTheme.resolve(tintHex: analogousCoral.tintHex, gradientHexes: analogousCoral.gradientHexes) == analogousCoral)
+		#expect(SpaceTheme.resolve(tintHex: "not-a-hex") == .default)
 		expectNoDifference(personal.spaces[0].pinnedItems, [
 			.tab(ArcTab(url: "https://github.com/apple/swift", title: "Swift", customTitle: "Swift Repo")),
 			.folder(name: "Docs", items: [

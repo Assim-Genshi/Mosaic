@@ -178,6 +178,9 @@ extension DependencyValues {
 				"""
 			)
 		}
+		migrator.registerMigration("v2") { db in
+			try db.execute(sql: #"ALTER TABLE "spaces" ADD COLUMN "gradientHexes" TEXT"#)
+		}
 		return migrator
 	}
 

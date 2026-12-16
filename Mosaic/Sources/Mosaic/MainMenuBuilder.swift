@@ -110,8 +110,7 @@ final class MainMenuController: NSObject, NSMenuDelegate {
 			Self.sys("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
 		])
 		_ = Self.build(spacesMenu, [
-			MainAction.newSpace.makeMenuItem("New Space…"),
-			MainAction.editSpace.makeMenuItem("Edit Space"), .separator(),
+			MainAction.newSpace.makeMenuItem("New Space…"), .separator(),
 			MainAction.nextSpace.makeMenuItem("Next Space", key: String(NSEvent.SpecialKey.rightArrow.unicodeScalar), modifiers: [.command, .option]),
 			MainAction.previousSpace.makeMenuItem("Previous Space", key: String(NSEvent.SpecialKey.leftArrow.unicodeScalar), modifiers: [.command, .option]),
 			spacesTrailingSeparator,

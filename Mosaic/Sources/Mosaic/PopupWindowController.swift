@@ -132,7 +132,7 @@ final class PopupWindowController: AuxiliaryBrowserWindowController {
 	}
 
 	private func buildUI(palette: SpacePalette) {
-		applyWindowTheme(tint: palette.tint, accent: palette.accent)
+		applyWindowTheme(palette)
 		backButton.configureIcon(symbol: "chevron.left", pointSize: 14, weight: .medium, tooltip: "Back (⌘[)", size: 26) { [weak webView] in webView?.goBack() }
 		forwardButton.configureIcon(symbol: "chevron.right", pointSize: 14, weight: .medium, tooltip: "Forward (⌘])", size: 26) { [weak webView] in webView?.goForward() }
 		reloadButton.configureIcon(symbol: "arrow.clockwise", pointSize: 14, weight: .medium, tooltip: "Reload (⌘R)", size: 26) { [weak webView] in webView?.reloadOrStop() }

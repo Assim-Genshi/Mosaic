@@ -299,7 +299,8 @@ enum ArcImporter: Sendable {
 				result.spaces.append(
 					Space(
 						id: spaceID, profileID: profileID, name: importedSpace.name, iconName: importedSpace.iconName,
-						tintHex: importedSpace.theme.tintHex, accentHex: importedSpace.theme.accentHex
+						tintHex: importedSpace.theme.tintHex, accentHex: importedSpace.theme.accentHex,
+						gradientHexes: importedSpace.theme.encodedGradientHexes
 					)
 				)
 				result.firstSpaceID = result.firstSpaceID ?? spaceID

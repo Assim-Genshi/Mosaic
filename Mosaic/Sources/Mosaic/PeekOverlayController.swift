@@ -67,7 +67,7 @@ final class PeekOverlayController: NSViewController {
 
 	init(
 		url: URL, profileID: UUID, sourceTabID: UUID? = nil, isPrivate: Bool = false,
-		extensionProfileID: UUID? = nil, palette: SpacePalette = .defaultGraphite,
+		extensionProfileID: UUID? = nil, palette: SpacePalette = .default,
 		store: BrowserStore? = nil, runtime: MosaicEngineRuntime
 	) {
 		initialURL = url
