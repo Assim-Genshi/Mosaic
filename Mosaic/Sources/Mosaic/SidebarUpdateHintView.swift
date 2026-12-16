@@ -1,305 +1,83 @@
 import AppKit
 import SwiftUI
-import QuartzCore
-import Observation
 
-@MainActor
-@Observable
-private final class UpdateHintViewState {
-	var hint: UpdateHint?
-	var palette: SpacePalette = .defaultGraphite
-	var isHovered = false
-	var isExpanded = false
-}
-
-@MainActor
-final class SidebarUpdateHintView: NSView {
-	static let collapsedAvailableHeight: CGFloat = 25
-	static let expandedAvailableHeight: CGFloat = 66
-	static let updatedCardHeight: CGFloat = 58
-	private static let cornerRadius: CGFloat = 12.5
-	private static let hoverExpandDelay: Duration = .milliseconds(300)
-	private static let slideTravelDistance: CGFloat = 86
-
-	var onRestartAndUpdate: (() -> Void)?
-	var onOpenReleaseNotes: ((URL) -> Void)?
-	var onDismissUpdated: (() -> Void)?
-	var onLayoutImpactChanged: ((_ animated: Bool, _ duration: CFTimeInterval, _ timing: CAMediaTimingFunction) -> Void)?
-	var onInteractionEnded: (() -> Void)?
-
-	private(set) var isDisplayed = false
-	var isInteracting: Bool {
-		state.isHovered || state.isExpanded
-	}
-
-	var restingHeight: CGFloat {
-		guard isDisplayed, let hint = state.hint else { return 0 }
-		switch hint {
-			case .available: return Self.collapsedAvailableHeight
-			case .updated: return Self.updatedCardHeight
-		}
-	}
-
-	private let state = UpdateHintViewState()
-	private let glassView = NSGlassEffectView()
-	private var heightConstraint: NSLayoutConstraint!
-	private var hoverDwellTask: Task<Void, Never>?
-	private var animationToken = 0
-	private var isExiting = false
-	private var pendingNextHint: UpdateHint?
-
-	override init(frame frameRect: NSRect) {
-		super.init(frame: frameRect)
-		wantsLayer = true
-		isHidden = true
-		installHoverTracking()
-		applyDropShadow(alpha: 0.24, radius: 10, offset: NSSize(width: 0, height: -3))
-
-		glassView.cornerRadius = Self.cornerRadius
-		glassView.effectIsInteractive = true
-		let hosting = NSHostingView(
-			rootView: SidebarUpdateHintContent(
-				state: state,
-				onExpandCollapsedTap: { [weak self] in self?.expandImmediatelyIfAvailable() },
-				onRestartAndUpdate: { [weak self] in self?.onRestartAndUpdate?() },
-				onOpenReleaseNotes: { [weak self] url in self?.onOpenReleaseNotes?(url) },
-				onDismissUpdated: { [weak self] in self?.onDismissUpdated?() }
-			)
-		)
-		hosting.sizingOptions = []
-		glassView.contentView = hosting
-		addSubview(glassView)
-		glassView.pinEdges(to: self)
-
-		heightConstraint = heightAnchor.constraint(equalToConstant: Self.collapsedAvailableHeight)
-		heightConstraint.isActive = true
-	}
-
-	@available(*, unavailable)
-	required init?(coder _: NSCoder) {
-		fatalError("init(coder:) is unavailable")
-	}
-
-	override var mouseDownCanMoveWindow: Bool {
-		false
-	}
-
-	override func mouseDown(with _: NSEvent) {}
-
-	override func layout() {
-		super.layout()
-		updateRoundedShadowPath(radius: Self.cornerRadius)
-	}
-
-	func applyPalette(_ palette: SpacePalette) {
-		state.palette = palette
-		appearance = NSAppearance(named: palette.isDark ? .darkAqua : .aqua)
-	}
-
-	func setHint(_ hint: UpdateHint?, animated: Bool = true) {
-		if hint == state.hint, !isExiting {
-			return
-		}
-
-		if let hint {
-			if isDisplayed, state.hint != nil, !isExiting {
-				pendingNextHint = hint
-				dismissCurrent(animated: animated)
-				return
-			}
-			pendingNextHint = nil
-			presentHint(hint, animated: animated)
-		} else {
-			pendingNextHint = nil
-			guard isDisplayed else { return }
-			dismissCurrent(animated: animated)
-		}
-	}
-
-	// MARK: - Hover Tracking
-
-	override func mouseEntered(with _: NSEvent) {
-		guard isDisplayed, !isExiting else { return }
-		state.isHovered = true
-		guard case .available = state.hint, !state.isExpanded else { return }
-		scheduleHoverExpand()
-	}
-
-	override func mouseExited(with _: NSEvent) {
-		state.isHovered = false
-		hoverDwellTask?.cancel()
-		hoverDwellTask = nil
-		if case .available = state.hint, state.isExpanded {
-			setExpanded(false, animated: true)
-		}
-		onInteractionEnded?()
-	}
-
-	private func scheduleHoverExpand() {
-		hoverDwellTask?.cancel()
-		hoverDwellTask = Task { [weak self] in
-			try? await Task.sleep(for: Self.hoverExpandDelay)
-			guard let self, !Task.isCancelled, self.state.isHovered, !self.isExiting, case .available = self.state.hint else { return }
-			self.setExpanded(true, animated: true)
-		}
-	}
-
-	private func expandImmediatelyIfAvailable() {
-		guard case .available = state.hint, !isExiting, !state.isExpanded else { return }
-		hoverDwellTask?.cancel()
-		hoverDwellTask = nil
-		setExpanded(true, animated: true)
-	}
-
-	func setExpanded(_ expanded: Bool, animated: Bool) {
-		guard state.isExpanded != expanded else { return }
-		state.isExpanded = expanded
-		let targetHeight = expanded ? Self.expandedAvailableHeight : Self.collapsedAvailableHeight
-
-		guard animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
-			heightConstraint.constant = targetHeight
-			superview?.layoutSubtreeIfNeeded()
-			return
-		}
-
-		let spring = expanded ? CASpringAnimation.make(keyPath: "constant", stiffness: 362, damping: 27.4) : nil
-		heightConstraint.animations = spring.map { ["constant": $0] } ?? [:]
-		NSAnimationContext.runAnimationGroup { ctx in
-			ctx.duration = spring?.duration ?? 0.20
-			ctx.timingFunction = expanded ? nil : CAMediaTimingFunction(name: .easeOut)
-			ctx.allowsImplicitAnimation = true
-			heightConstraint.animator().constant = targetHeight
-			superview?.layoutSubtreeIfNeeded()
-		}
-	}
-
-	// MARK: - Enter & Exit Animations
-
-	private func presentHint(_ hint: UpdateHint, animated: Bool) {
-		hoverDwellTask?.cancel()
-		hoverDwellTask = nil
-		animationToken &+= 1
-		isExiting = false
-		state.hint = hint
-		state.isHovered = false
-		state.isExpanded = false
-
-		let targetHeight = hint.isAvailable ? Self.collapsedAvailableHeight : Self.updatedCardHeight
-		heightConstraint.constant = targetHeight
-		isDisplayed = true
-		isHidden = false
-		superview?.layoutSubtreeIfNeeded()
-
-		let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-		let shouldAnimate = animated && !reduceMotion
-		onLayoutImpactChanged?(shouldAnimate, 0.22, .mosaicEaseOut)
-
-		guard shouldAnimate, let layer else {
-			CATransaction.withoutAnimation {
-				self.layer?.removeAllAnimations()
-				self.layer?.transform = CATransform3DIdentity
-				self.layer?.opacity = 1
-			}
-			return
-		}
-
-		layer.animateSpring("transform.translation.y", from: -Self.slideTravelDistance, to: CGFloat(0), stiffness: 110, damping: 8.3, key: "updateHint.y")
-		layer.animate("opacity", from: Float(0), to: Float(1), duration: 0.18, timing: .mosaicEaseOut, key: "updateHint.opacity")
-	}
-
-	private func dismissCurrent(animated: Bool) {
-		hoverDwellTask?.cancel()
-		hoverDwellTask = nil
-		animationToken &+= 1
-		let token = animationToken
-		state.isHovered = false
-		state.isExpanded = false
-		isExiting = true
-
-		let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-		guard animated, !reduceMotion, let layer else {
-			finishDismiss()
-			return
-		}
-
-		let easeIn = CAMediaTimingFunction(name: .easeIn)
-		isDisplayed = false
-		onLayoutImpactChanged?(true, 0.25, easeIn)
-
-		CATransaction.begin()
-		CATransaction.setCompletionBlock { [weak self] in
-			MainActor.assumeIsolated {
-				guard let self, self.animationToken == token else { return }
-				self.finishDismiss()
-			}
-		}
-		layer.animate("transform.translation.y", to: -Self.slideTravelDistance, duration: 0.25, timing: easeIn, key: "updateHint.y")
-		layer.animate("opacity", to: Float(0), duration: 0.25, timing: easeIn, key: "updateHint.opacity")
-		CATransaction.commit()
-	}
-
-	private func finishDismiss() {
-		isExiting = false
-		isDisplayed = false
-		isHidden = true
-		state.hint = nil
-		CATransaction.withoutAnimation {
-			layer?.removeAllAnimations()
-			layer?.transform = CATransform3DIdentity
-			layer?.opacity = 1
-		}
-		onLayoutImpactChanged?(false, 0, .mosaicEaseOut)
-
-		if let next = pendingNextHint {
-			pendingNextHint = nil
-			presentHint(next, animated: true)
-		}
-	}
-}
-
-private extension UpdateHint {
-	var isAvailable: Bool {
-		if case .available = self {
-			true
-		} else {
-			false
-		}
-	}
-}
-
-// MARK: - Interior SwiftUI Views
-
-private struct SidebarUpdateHintContent: View {
-	let state: UpdateHintViewState
-	let onExpandCollapsedTap: () -> Void
+struct SidebarUpdateHintCard: View {
+	let hint: UpdateHint
+	let palette: SpacePalette
+	@Binding var isExpanded: Bool
 	let onRestartAndUpdate: () -> Void
 	let onOpenReleaseNotes: (URL) -> Void
 	let onDismissUpdated: () -> Void
+	let onInteractingChanged: (Bool) -> Void
+
+	@Environment(\.accessibilityReduceMotion) private var reduceMotion
+	@State private var isHovered = false
+
+	private var cardHeight: CGFloat {
+		switch hint {
+			case .available: isExpanded ? 66 : 25
+			case .updated: 58
+		}
+	}
 
 	var body: some View {
 		Group {
-			switch state.hint {
+			switch hint {
 				case .available:
 					AvailableUpdateCardContent(
-						palette: state.palette,
-						isHovered: state.isHovered,
-						isExpanded: state.isExpanded,
-						onExpandCollapsedTap: onExpandCollapsedTap,
+						palette: palette,
+						isHovered: isHovered,
+						isExpanded: isExpanded,
+						onExpandCollapsedTap: expandImmediately,
 						onRestartAndUpdate: onRestartAndUpdate
 					)
-				case let .updated(_, releaseURL):
+				case let .updated(releaseURL):
 					UpdatedCardContent(
-						palette: state.palette,
+						palette: palette,
 						releaseURL: releaseURL,
 						onOpenReleaseNotes: onOpenReleaseNotes,
 						onDismiss: onDismissUpdated
 					)
-				case nil:
-					Color.clear
 			}
 		}
-		.frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .top)
+		.frame(maxWidth: .infinity, alignment: .top)
+		.frame(height: cardHeight, alignment: .top)
 		.clipped()
+		.glassEffect(.regular.interactive(), in: .rect(cornerRadius: 12.5))
+		.shadow(color: .black.opacity(0.24), radius: 10, y: 3)
+		.onHover { hovered in
+			isHovered = hovered
+			if !hovered, isExpanded {
+				withAnimation(reduceMotion ? nil : .easeOut(duration: 0.20)) {
+					isExpanded = false
+				}
+			}
+		}
+		.task(id: isHovered) {
+			guard isHovered, hint == .available, !isExpanded else { return }
+			try? await Task.sleep(for: .milliseconds(300))
+			guard !Task.isCancelled, isHovered else { return }
+			expandImmediately()
+		}
+		.onChange(of: hint) {
+			isHovered = false
+			isExpanded = false
+		}
+		.onChange(of: isHovered || isExpanded) { _, interacting in
+			onInteractingChanged(interacting)
+		}
+		.onDisappear {
+			isHovered = false
+			isExpanded = false
+			onInteractingChanged(false)
+		}
+	}
+
+	private func expandImmediately() {
+		guard hint == .available, !isExpanded else { return }
+		withAnimation(reduceMotion ? nil : .spring(response: 0.33, dampingFraction: 0.72)) {
+			isExpanded = true
+		}
 	}
 }
 

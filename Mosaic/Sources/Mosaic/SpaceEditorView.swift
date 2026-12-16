@@ -21,7 +21,7 @@ struct SpaceEditorView: View {
 		self.onDismiss = onDismiss
 		_name = State(initialValue: editingSpace?.name ?? "")
 		_iconName = State(initialValue: editingSpace?.iconName ?? "✨")
-		_selectedTheme = State(initialValue: SpaceTheme.presets.first { $0.tintHex == editingSpace?.tintHex } ?? .ocean)
+		_selectedTheme = State(initialValue: editingSpace.map { SpaceTheme.resolve(tintHex: $0.tintHex, accentHex: $0.accentHex) } ?? .ocean)
 		_selectedProfileID = State(initialValue: editingSpace?.profileID ?? store.activeProfile?.id)
 	}
 
@@ -55,7 +55,12 @@ struct SpaceEditorView: View {
 			}
 
 			VStack(alignment: .leading, spacing: 6) {
-				Text("Theme").font(.caption).foregroundStyle(.secondary)
+				HStack {
+					Text("Theme").font(.caption).foregroundStyle(.secondary)
+					Spacer()
+					ColorPicker("Custom Color", selection: customColorBinding, supportsOpacity: false)
+						.labelsHidden()
+				}
 				HStack(spacing: 8) {
 					ForEach(SpaceTheme.presets) { preset in
 						Button { selectedTheme = preset } label: {
@@ -122,5 +127,16 @@ struct SpaceEditorView: View {
 		}
 		.padding(16)
 		.frame(width: 268)
+	}
+
+	private var customColorBinding: Binding<Color> {
+		Binding(
+			get: { Color(nsColor: NSColor(mosaicHex: selectedTheme.tintHex)) },
+			set: { newColor in
+				guard let srgb = NSColor(newColor).usingColorSpace(.sRGB) else { return }
+				let hex = SpaceTheme.formatHexRGB(r: srgb.redComponent, g: srgb.greenComponent, b: srgb.blueComponent)
+				selectedTheme = SpaceTheme.resolve(tintHex: hex)
+			}
+		)
 	}
 }

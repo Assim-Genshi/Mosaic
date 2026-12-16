@@ -12,6 +12,22 @@ extension CATransaction {
 	static func withoutAnimation(_ body: () -> Void) {
 		begin(); setDisableActions(true); body(); commit()
 	}
+
+	static func animate(_ body: () -> Void, onComplete: (@MainActor () -> Void)? = nil) {
+		begin()
+		if let onComplete {
+			setCompletionBlock { MainActor.assumeIsolated(onComplete) }
+		}
+		body()
+		commit()
+	}
+
+	static func animateAsync(timeout: Duration, _ body: () -> Void) async {
+		await CallbackRace<Void>().run(timeout: timeout, fallback: ()) { finish in
+			animate(body) { finish(()) }
+			return nil
+		}
+	}
 }
 
 @MainActor
@@ -164,6 +180,12 @@ extension NSView {
 		layer?.shadowOpacity = 1; layer?.shadowRadius = radius; layer?.shadowOffset = offset
 	}
 
+	func clearDropShadow() {
+		shadow = nil
+		layer?.shadowOpacity = 0
+		layer?.shadowPath = nil
+	}
+
 	func updateRoundedShadowPath(radius: CGFloat) {
 		guard let layer, bounds.width > 0, bounds.height > 0 else { return }
 		let r = min(radius, min(bounds.width, bounds.height) / 2)
@@ -256,7 +278,7 @@ extension WKWebView {
 
 	@discardableResult
 	func loadNavigableURL(_ url: URL) -> WKNavigation? {
-		url.isFileURL ? loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent()) : load(url)
+		url.isFileURL ? loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent()) : load(URLRequest(url: url))
 	}
 }
 
@@ -283,6 +305,16 @@ extension MosaicWebView {
 		}
 		config.afterScreenUpdates = afterScreenUpdates
 		return try? await takeSnapshot(configuration: config)
+	}
+}
+
+@MainActor
+func withTimeout<T>(_ duration: Duration, operation: @escaping @MainActor () async -> T?) async -> T? {
+	await CallbackRace<T?>().run(timeout: duration, fallback: nil) { finish in
+		let task = Task { @MainActor in
+			finish(await operation())
+		}
+		return { task.cancel() }
 	}
 }
 

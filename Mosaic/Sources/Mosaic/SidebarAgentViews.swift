@@ -279,10 +279,10 @@ final class SidebarAgentPopoverOverlay: NSView {
 			layer?.opacity = 1; layer?.transform = CATransform3DIdentity
 			return
 		}
-		CATransaction.begin()
-		layer.animate("opacity", from: Float(0), to: Float(1), duration: 0.16, timing: .mosaicEaseOut, key: "agentPopover.opacity")
-		layer.animate("transform.translation.y", from: CGFloat(-8), to: CGFloat(0), duration: 0.20, timing: .mosaicEaseOut, key: "agentPopover.y")
-		CATransaction.commit()
+		CATransaction.animate {
+			layer.animate("opacity", from: Float(0), to: Float(1), duration: 0.16, timing: .mosaicEaseOut, key: "agentPopover.opacity")
+			layer.animate("transform.translation.y", from: CGFloat(-8), to: CGFloat(0), duration: 0.20, timing: .mosaicEaseOut, key: "agentPopover.y")
+		}
 	}
 
 	func dismiss(animated: Bool = true) {
@@ -307,11 +307,10 @@ final class SidebarAgentPopoverOverlay: NSView {
 		}
 
 		guard animated, let layer, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { cleanup(); return }
-		CATransaction.begin()
-		CATransaction.setCompletionBlock { MainActor.assumeIsolated(cleanup) }
-		layer.animate("opacity", from: nil, to: Float(0), duration: 0.11, timing: .init(name: .easeIn), key: "agentPopover.opacity")
-		layer.animate("transform.translation.y", from: nil, to: CGFloat(-6), duration: 0.11, timing: .init(name: .easeIn), key: "agentPopover.y")
-		CATransaction.commit()
+		CATransaction.animate({
+			layer.animate("opacity", from: nil, to: Float(0), duration: 0.11, timing: .init(name: .easeIn), key: "agentPopover.opacity")
+			layer.animate("transform.translation.y", from: nil, to: CGFloat(-6), duration: 0.11, timing: .init(name: .easeIn), key: "agentPopover.y")
+		}, onComplete: cleanup)
 	}
 
 	private func installEventMonitor() {

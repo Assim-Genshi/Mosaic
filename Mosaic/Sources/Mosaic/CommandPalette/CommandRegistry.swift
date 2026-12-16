@@ -62,7 +62,7 @@ enum MainAction: Int, TaggedAction {
 enum AppAction: Int, TaggedAction {
 	case newPrivateWindow, newMosaicLite, newProfile
 	case smartUndo, showHistory, clearHistory, toggleStayOnTop, showDownloads
-	case openChromeWebStore, showExtensionsSettings, showSettings, showMainWindow
+	case openChromeWebStore, showExtensionsSettings, showSettings, importBrowserData, showMainWindow
 
 	static var selector: Selector {
 		#selector(MosaicAppDelegate.performAppAction(_:))
@@ -176,6 +176,7 @@ enum CommandRegistry: Sendable {
 		cmd("sleepActiveTab", "Sleep Active Tab", symbol: "moon.zzz", action: MainAction.sleepTab, key: "s", modifiers: [.command, .option], keywords: ["hibernate", "suspend", "memory", "ram"], inPrivate: false, windowShortcut: true),
 		cmd("clearToday", "Clear Today", symbol: "sparkles", action: MainAction.clearToday, key: "k", modifiers: [.command, .shift], keywords: ["archive", "sweep", "clean"]),
 		cmd("showMainWindow", "Main Window", symbol: "macwindow", action: AppAction.showMainWindow),
+		cmd("importBrowserData", "Import from Another Browser…", symbol: "square.and.arrow.down", action: AppAction.importBrowserData, keywords: ["arc", "chrome", "safari", "bookmarks", "history", "cookies", "migrate"], inPrivate: false),
 		cmd("openSettings", "Settings…", symbol: "gearshape", action: AppAction.showSettings, key: ",", keywords: ["preferences", "mcp", "doh", "proxy", "performance", "adblock"]),
 	]
 

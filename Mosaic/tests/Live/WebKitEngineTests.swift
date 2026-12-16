@@ -24,6 +24,36 @@ extension LiveSuite {
 			#expect(webView.isClosedPage)
 		}
 
+		@Test func `Blob fetches and blob Web Workers succeed on HTTPS pages`() async throws {
+			let runtime = MosaicEngineRuntime()
+			let webView = runtime.makeWebView(profileID: UUID(), isPrivate: true)
+			defer { webView.closeImmediately() }
+
+			try await webView.loadHTMLAndWait(
+				"<!doctype html><html><body>ok</body></html>",
+				baseURL: #require(URL(string: "https://example.com/"))
+			)
+
+			let result = try await webView.callAsyncJavaScript(
+				"""
+				const htmlURL = URL.createObjectURL(new Blob(['<p>blob-ok</p>'], { type: 'text/html' }));
+				const fetched = await (await fetch(htmlURL)).text();
+				URL.revokeObjectURL(htmlURL);
+
+				const workerURL = URL.createObjectURL(new Blob(["postMessage('worker-ok');"], { type: 'application/javascript' }));
+				const workerMsg = await new Promise((resolve, reject) => {
+					const w = new Worker(workerURL);
+					w.onmessage = (e) => { w.terminate(); resolve(e.data); };
+					w.onerror = (e) => { w.terminate(); reject(e.message || 'worker error'); };
+				});
+				URL.revokeObjectURL(workerURL);
+				return fetched + '|' + workerMsg;
+				""",
+				contentWorld: .page
+			) as? String
+			#expect(result == "<p>blob-ok</p>|worker-ok")
+		}
+
 		@Test func `Unstyled pages keep a white background in dark appearance while matching prefers-color-scheme: dark`() async throws {
 			let runtime = MosaicEngineRuntime()
 			let webView = MosaicWebView(

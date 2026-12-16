@@ -231,6 +231,7 @@ final class MosaicWebView: WKWebView {
 	private var networkInspectorTask: Task<Void, Never>?
 	var appliedContentRuleState: (enabled: Bool, generation: Int)?
 	var hasCommittedNavigation = false
+	var pendingMainFrameURL: URL?
 	let overlayState = PageOverlayState()
 	var lastMainFrameHTTPStatus: Int?
 	let translation = PageTranslationController()
@@ -306,23 +307,45 @@ final class MosaicWebView: WKWebView {
 		}
 	}
 
-	private func retryFailedURLIfNeeded(fromOrigin: Bool) -> WKNavigation? {
-		guard let error = pageError, error.isProvisional || url == nil else { return nil }
-		let target = error.failedURL
+	@discardableResult
+	override func load(_ request: URLRequest) -> WKNavigation? {
+		if let url = request.url {
+			pendingMainFrameURL = url
+		}
+		return super.load(request)
+	}
+
+	@discardableResult
+	override func loadFileURL(_ URL: URL, allowingReadAccessTo readAccessURL: URL) -> WKNavigation? {
+		pendingMainFrameURL = URL
+		return super.loadFileURL(URL, allowingReadAccessTo: readAccessURL)
+	}
+
+	private func loadTarget(_ target: URL, fromOrigin: Bool) -> WKNavigation? {
 		if target.isFileURL {
 			return loadFileURL(target, allowingReadAccessTo: target.deletingLastPathComponent())
 		}
 		return load(URLRequest(url: target, cachePolicy: fromOrigin ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy))
 	}
 
+	private func performReload(fromOrigin: Bool) -> WKNavigation? {
+		if let error = pageError, error.isProvisional || url == nil {
+			return loadTarget(error.failedURL, fromOrigin: fromOrigin)
+		}
+		if url == nil, backForwardList.currentItem == nil, let target = pendingMainFrameURL {
+			return loadTarget(target, fromOrigin: fromOrigin)
+		}
+		return fromOrigin ? super.reloadFromOrigin() : super.reload()
+	}
+
 	@discardableResult
 	override func reload() -> WKNavigation? {
-		retryFailedURLIfNeeded(fromOrigin: false) ?? super.reload()
+		performReload(fromOrigin: false)
 	}
 
 	@discardableResult
 	override func reloadFromOrigin() -> WKNavigation? {
-		retryFailedURLIfNeeded(fromOrigin: true) ?? super.reloadFromOrigin()
+		performReload(fromOrigin: true)
 	}
 
 	@discardableResult
@@ -549,10 +572,13 @@ extension WKWebView {
 }
 
 @MainActor
-final class CallbackRace<T: Sendable> {
-	private var cont: CheckedContinuation<T, Never>?
+final class CallbackRace<T> {
+	private var cont: CheckedContinuation<Void, Never>?
 	private var timer: Task<Void, Never>?
 	private var cleanup: (() -> Void)?
+	private var result: T?
+	private var timeoutValue: T?
+	private var cancelValue: T?
 
 	func run(
 		timeout: Duration,
@@ -561,10 +587,16 @@ final class CallbackRace<T: Sendable> {
 		beforeTimeout: (@MainActor () async -> Void)? = nil,
 		start: (@escaping @MainActor (T) -> Void) -> (() -> Void)?
 	) async -> T {
+		let resolvedCancel = cancelFallback ?? fallback
+		timeoutValue = fallback
+		cancelValue = resolvedCancel
 		await withTaskCancellationHandler {
 			await withCheckedContinuation { cont in
 				guard !Task.isCancelled else {
-					cont.resume(returning: cancelFallback ?? fallback)
+					self.result = resolvedCancel
+					self.timeoutValue = nil
+					self.cancelValue = nil
+					cont.resume()
 					return
 				}
 				self.cont = cont
@@ -574,23 +606,41 @@ final class CallbackRace<T: Sendable> {
 						await beforeTimeout?()
 						try? await Task.sleep(for: timeout)
 						guard !Task.isCancelled else { return }
-						self?.finish(fallback)
+						self?.finishTimeout()
 					}
 				}
 			}
 		} onCancel: {
-			Task { @MainActor in self.finish(cancelFallback ?? fallback) }
+			Task { @MainActor in self.finishCancel() }
+		}
+		let output = result ?? fallback
+		result = nil
+		return output
+	}
+
+	private func finishTimeout() {
+		if let value = timeoutValue {
+			finish(value)
+		}
+	}
+
+	private func finishCancel() {
+		if let value = cancelValue {
+			finish(value)
 		}
 	}
 
 	private func finish(_ value: T) {
 		guard let cont else { return }
 		self.cont = nil
+		result = value
+		timeoutValue = nil
+		cancelValue = nil
 		timer?.cancel()
 		timer = nil
 		let onCleanup = cleanup
 		cleanup = nil
 		onCleanup?()
-		cont.resume(returning: value)
+		cont.resume()
 	}
 }

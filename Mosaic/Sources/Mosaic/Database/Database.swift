@@ -12,11 +12,10 @@ extension DependencyValues {
 		configuration.busyMode = .timeout(5)
 		configuration.prepareDatabase { [context] db in
 			#if DEBUG
-			db.trace(options: .profile) {
-				guard !$0.expandedDescription.hasPrefix("--") else { return }
-				switch context {
-					case .live: logger.debug("\($0.expandedDescription)")
-					case .preview, .test: break
+			if context == .live {
+				db.trace(options: .profile) {
+					if case let .profile(stmt, _) = $0, stmt.sql.hasPrefix("--") { return }
+					logger.debug("\($0.expandedDescription)")
 				}
 			}
 			#endif

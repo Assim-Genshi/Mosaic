@@ -110,8 +110,6 @@ final class SidebarTabCellView: HoverTableCellView {
 	override init(frame frameRect: NSRect) {
 		super.init(frame: frameRect)
 		styleRounded(radius: 9)
-		applyDropShadow(alpha: 0.18, radius: 3, offset: NSSize(width: 0, height: -1))
-		layer?.shadowOpacity = 0
 
 		iconView.imageScaling = .scaleProportionallyDown
 		iconView.styleRounded(radius: 4, clips: true)
@@ -246,9 +244,14 @@ final class SidebarTabCellView: HoverTableCellView {
 		layer?.backgroundColor = (isSelectedRow ? palette.selectedFill : (isHovered ? palette.hoverFill : .clear)).cgColor
 		layer?.borderWidth = isSelectedRow ? 0.5 : 0
 		layer?.borderColor = palette.overlay(dark: 0.18, light: 0.08).cgColor
-		layer?.shadowOpacity = isSelectedRow ? (palette.isDark ? 1 : 0.45) : 0
 		if isSelectedRow {
+			let alpha: CGFloat = palette.isDark ? 0.18 : 0.08
+			if shadow?.shadowColor?.alphaComponent != alpha {
+				applyDropShadow(alpha: alpha, radius: 3, offset: NSSize(width: 0, height: -1))
+			}
 			updateRoundedShadowPath(radius: 9)
+		} else if shadow != nil {
+			clearDropShadow()
 		}
 	}
 
@@ -256,6 +259,7 @@ final class SidebarTabCellView: HoverTableCellView {
 
 	override func prepareForReuse() {
 		onClose = nil; onResetPinned = nil; onToggleMute = nil
+		isSelectedRow = false
 		isDriftedPinned = false; sleepsPinnedOnClose = false; portLabelText = nil; lastFadeKey = nil
 		portLabel.stringValue = ""; portContainer.isHidden = true; peekBadge.isHidden = true; resetCap.isEnabled = false
 		resetCap.layer?.backgroundColor = NSColor.clear.cgColor
@@ -342,56 +346,91 @@ final class SidebarDividerCellView: HoverTableCellView {
 
 struct SidebarFooterView: View {
 	let store: BrowserStore
+	let updater: AppUpdater?
 	let isAgentPopoverOpen: Bool
 	let onToggleAgentPopover: () -> Void
 	let onTogglePlayPause: (UUID, Bool) -> Void
 	let onToggleMute: (UUID) -> Void
 	let onTogglePiP: (UUID) -> Void
+	let onRestartAndUpdate: () -> Void
+	let onOpenReleaseNotes: (URL) -> Void
+	let onDismissUpdated: () -> Void
+	let onUpdateHintInteractingChanged: (Bool) -> Void
+	let onRestingHeightChanged: (CGFloat) -> Void
+
+	@Environment(\.accessibilityReduceMotion) private var reduceMotion
+	@State private var isUpdateHintExpanded = false
 
 	var body: some View {
 		let track = store.primaryNowPlaying
 		let agentLabel = store.sidebarAgentIndicatorLabel
-		if track != nil || agentLabel != nil {
-			let palette = store.activeSpace.palette
-			let (accent, primary, secondary) = (Color(nsColor: palette.accent), Color(nsColor: palette.primaryText), Color(nsColor: palette.secondaryText))
-			VStack(spacing: 6) {
-				if let track {
-					let subtitle = [track.artist, track.album].compactMap { $0?.nonEmptyTrimmed }.joined(separator: " · ")
-					HStack(spacing: 8) {
-						Image(systemName: track.isPlaying ? "waveform" : "music.note")
-							.font(.system(size: 12, weight: .semibold))
-							.foregroundStyle(track.isPlaying ? accent : secondary)
-							.frame(width: 16, height: 16)
-						VStack(alignment: .leading, spacing: 1) {
-							Text(track.title).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(primary).lineLimit(1)
-							if !subtitle.isEmpty {
-								Text(subtitle).font(.system(size: 10)).foregroundStyle(secondary).lineLimit(1)
-							}
-						}
-						Spacer(minLength: 4)
-						HStack(spacing: 2) {
-							if track.canTogglePictureInPicture || track.isPictureInPicture {
-								miniButton(track.isPictureInPicture ? "pip.exit" : "pip.enter", "Picture in Picture", secondary) { onTogglePiP(track.tabID) }
-							}
-							miniButton(track.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill", "Mute / Unmute", secondary) { onToggleMute(track.tabID) }
-							miniButton(track.isPlaying ? "pause.fill" : "play.fill", "Play / Pause", primary) { onTogglePlayPause(track.tabID, track.isPlaying) }
+		let updateHint = updater?.hint
+		let hasContent = track != nil || agentLabel != nil || updateHint != nil
+		let palette = store.activeSpace.palette
+		let (accent, primary, secondary) = (Color(nsColor: palette.accent), Color(nsColor: palette.primaryText), Color(nsColor: palette.secondaryText))
+
+		VStack(spacing: 6) {
+			if let track {
+				let subtitle = [track.artist, track.album].compactMap { $0?.nonEmptyTrimmed }.joined(separator: " · ")
+				HStack(spacing: 8) {
+					Image(systemName: track.isPlaying ? "waveform" : "music.note")
+						.font(.system(size: 12, weight: .semibold))
+						.foregroundStyle(track.isPlaying ? accent : secondary)
+						.frame(width: 16, height: 16)
+					VStack(alignment: .leading, spacing: 1) {
+						Text(track.title).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(primary).lineLimit(1)
+						if !subtitle.isEmpty {
+							Text(subtitle).font(.system(size: 10)).foregroundStyle(secondary).lineLimit(1)
 						}
 					}
-					.padding(.leading, 9).padding(.trailing, 7).frame(height: 44)
-					.background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(nsColor: palette.pillFill)).stroke(primary.opacity(0.12), lineWidth: 0.5))
-					.contentShape(Rectangle())
-					.onTapGesture { store.selectTab(track.tabID) }
+					Spacer(minLength: 4)
+					HStack(spacing: 2) {
+						if track.canTogglePictureInPicture || track.isPictureInPicture {
+							miniButton(track.isPictureInPicture ? "pip.exit" : "pip.enter", "Picture in Picture", secondary) { onTogglePiP(track.tabID) }
+						}
+						miniButton(track.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill", "Mute / Unmute", secondary) { onToggleMute(track.tabID) }
+						miniButton(track.isPlaying ? "pause.fill" : "play.fill", "Play / Pause", primary) { onTogglePlayPause(track.tabID, track.isPlaying) }
+					}
 				}
-				if let agentLabel {
-					SidebarAgentIndicatorPill(
-						label: agentLabel,
-						palette: palette,
-						isActive: isAgentPopoverOpen || store.activeTab?.kind == .agent,
-						onTap: onToggleAgentPopover
-					)
-				}
+				.padding(.leading, 9).padding(.trailing, 7).frame(height: 44)
+				.background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(nsColor: palette.pillFill)).stroke(primary.opacity(0.12), lineWidth: 0.5))
+				.contentShape(Rectangle())
+				.onTapGesture { store.selectTab(track.tabID) }
 			}
-			.padding(.top, 6)
+			if let agentLabel {
+				SidebarAgentIndicatorPill(
+					label: agentLabel,
+					palette: palette,
+					isActive: isAgentPopoverOpen || store.activeTab?.kind == .agent,
+					onTap: onToggleAgentPopover
+				)
+			}
+			if let updateHint {
+				SidebarUpdateHintCard(
+					hint: updateHint,
+					palette: palette,
+					isExpanded: $isUpdateHintExpanded,
+					onRestartAndUpdate: onRestartAndUpdate,
+					onOpenReleaseNotes: onOpenReleaseNotes,
+					onDismissUpdated: onDismissUpdated,
+					onInteractingChanged: onUpdateHintInteractingChanged
+				)
+				.transition(.move(edge: .bottom).combined(with: .opacity))
+			}
+		}
+		.padding(.top, hasContent ? 6 : 0)
+		.animation(
+			reduceMotion ? nil : (updateHint != nil ? .spring(response: 0.55, dampingFraction: 0.58) : .easeIn(duration: 0.25)),
+			value: updateHint
+		)
+		.onChange(of: updateHint) {
+			if updateHint != .available {
+				isUpdateHintExpanded = false
+			}
+		}
+		.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+			guard !(updateHint == .available && isUpdateHintExpanded) else { return }
+			onRestingHeightChanged(height)
 		}
 	}
 
@@ -411,10 +450,12 @@ final class SidebarFooterBackdropView: NSView {
 	private let blurView = NSVisualEffectView()
 	private let tintLayer = CAGradientLayer()
 	private var lastMaskHeight: CGFloat = 0
+	private var isBackdropVisible = false
 
 	override init(frame frameRect: NSRect) {
 		super.init(frame: frameRect)
 		wantsLayer = true
+		alphaValue = 0
 		isHidden = true
 		blurView.material = .sidebar
 		blurView.blendingMode = .withinWindow
@@ -447,6 +488,29 @@ final class SidebarFooterBackdropView: NSView {
 			if abs(lastMaskHeight - bounds.height) > 1 {
 				lastMaskHeight = bounds.height
 				blurView.maskImage = Self.makeVerticalMaskImage(fadeFraction: CGFloat(fadeEnd))
+			}
+		}
+	}
+
+	func setVisible(_ visible: Bool, animated: Bool) {
+		guard isBackdropVisible != visible else { return }
+		isBackdropVisible = visible
+		guard animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+			alphaValue = visible ? 1 : 0
+			isHidden = !visible
+			return
+		}
+		if visible {
+			isHidden = false
+		}
+		NSAnimationContext.runAnimationGroup { ctx in
+			ctx.duration = visible ? 0.18 : 0.22
+			ctx.timingFunction = CAMediaTimingFunction(name: visible ? .easeOut : .easeIn)
+			animator().alphaValue = visible ? 1 : 0
+		} completionHandler: { [weak self] in
+			MainActor.assumeIsolated {
+				guard let self, !self.isBackdropVisible else { return }
+				self.isHidden = true
 			}
 		}
 	}

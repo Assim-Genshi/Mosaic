@@ -6,14 +6,14 @@ import Observation
 import Dependencies
 
 enum UpdateHint: Equatable, Sendable {
-	case available(version: String)
-	case updated(version: String, releaseURL: URL)
+	case available
+	case updated(releaseURL: URL)
 }
 
 enum LaunchCeremony: Equatable, Sendable {
 	case none
 	case firstRun
-	case updated(version: String, releaseURL: URL)
+	case updated(releaseURL: URL, animatedRelaunch: Bool = false)
 }
 
 struct GitHubRelease: Decodable, Equatable, Sendable {
@@ -59,6 +59,7 @@ final class AppUpdater {
 	nonisolated static let expectedBundleID = "build.miguel.Mosaic"
 	nonisolated static let expectedTeamID = "LR4RJT6586"
 	nonisolated static let latestReleaseEndpoint = URL(string: "https://api.github.com/repos/\(repository)/releases/latest")!
+	nonisolated static let relaunchFlag = "--update-relaunch"
 
 	private static let initialCheckDelay: Duration = .seconds(4)
 	private static let pollInterval: Duration = .seconds(30 * 60)
@@ -123,7 +124,9 @@ final class AppUpdater {
 
 	// MARK: - Launch Ceremony & Lifecycle
 
-	func evaluateLaunchCeremony() -> LaunchCeremony {
+	func evaluateLaunchCeremony(
+		isUpdateRelaunch: Bool = CommandLine.arguments.contains(AppUpdater.relaunchFlag)
+	) -> LaunchCeremony {
 		let previousString = lastLaunchedVersion
 		if previousString.isEmpty {
 			$lastLaunchedVersion.withLock { $0 = currentVersionString }
@@ -137,7 +140,7 @@ final class AppUpdater {
 			clearStagingDirectory()
 			let url = URL(string: pendingUpdatedReleaseURL) ?? Self.defaultReleaseURL(for: currentVersionString)
 			$pendingUpdatedReleaseURL.withLock { $0 = "" }
-			return .updated(version: currentVersionString, releaseURL: url)
+			return .updated(releaseURL: url, animatedRelaunch: isUpdateRelaunch)
 		}
 
 		if previousString != currentVersionString {
@@ -147,9 +150,9 @@ final class AppUpdater {
 		return .none
 	}
 
-	func revealUpdatedHint(version: String, releaseURL: URL) {
+	func revealUpdatedHint(releaseURL: URL) {
 		guard stagedUpdate == nil else { return }
-		hint = .updated(version: version, releaseURL: releaseURL)
+		hint = .updated(releaseURL: releaseURL)
 	}
 
 	func dismissUpdatedHint() {
@@ -174,10 +177,19 @@ final class AppUpdater {
 		pollTask = nil
 	}
 
-	func restartAndUpdate() {
-		guard stagedUpdate != nil else { return }
+	@discardableResult
+	func restartAndUpdate() -> URL? {
+		guard let staged = stagedUpdate else { return nil }
+		guard Self.canInstallInPlace(targetApp: bundleURL, stagedApp: URL(fileURLWithPath: staged.appPath)) else {
+			return staged.releaseURL
+		}
 		isRestartingForUpdate = true
 		NSApp.terminate(nil)
+		return nil
+	}
+
+	func cancelRestartForUpdate() {
+		isRestartingForUpdate = false
 	}
 
 	func installStagedUpdateOnQuitIfNeeded() {
@@ -231,13 +243,13 @@ final class AppUpdater {
 			   Version(tolerant: existing.version) == candidate.version,
 			   FileManager.default.fileExists(atPath: existing.appPath)
 			{
-				hint = .available(version: existing.version)
+				hint = .available
 				return
 			}
 
 			let staged = try await downloadAndStage(candidate)
 			stagedUpdate = staged
-			hint = .available(version: staged.version)
+			hint = .available
 		} catch {
 			// Silent background retry on next poll cycle.
 		}
@@ -271,7 +283,7 @@ final class AppUpdater {
 			return
 		}
 		stagedUpdate = staged
-		hint = .available(version: staged.version)
+		hint = .available
 	}
 
 	private func clearStagingDirectory() {
@@ -385,7 +397,7 @@ final class AppUpdater {
 	fi
 
 	if [ "$RELAUNCH" = "1" ]; then
-		open "$TARGET"
+		open "$TARGET" --args --update-relaunch
 	fi
 	"""#
 

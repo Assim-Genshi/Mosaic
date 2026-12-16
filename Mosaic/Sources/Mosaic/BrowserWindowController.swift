@@ -24,7 +24,7 @@ class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMenuItemV
 	let pageOverlay = PageOverlayView()
 	let findBar = FindBarView()
 	private var _commandPalette: CommandPaletteController?
-	private(set) var copiedURLToast: CopiedURLToastView?
+	private(set) var toastView: ToastView?
 
 	var commandPalette: CommandPaletteController {
 		if let existing = _commandPalette {
@@ -97,19 +97,19 @@ class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMenuItemV
 		return false
 	}
 
-	func showCopiedURLToast(for url: URL, title: String = "Copied Current URL") {
-		let toast = copiedURLToast ?? {
-			let view = CopiedURLToastView()
-			backgroundView.addSubview(view)
-			view.snp.makeConstraints { $0.top.trailing.equalToSuperview().inset(14) }
-			copiedURLToast = view
-			return view
+	func showToast(_ title: String, shareURL: URL? = nil, dwell: Duration? = ToastView.dwellDuration) {
+		let view = toastView ?? {
+			let toast = ToastView()
+			backgroundView.addSubview(toast)
+			toast.snp.makeConstraints { $0.top.trailing.equalToSuperview().inset(14) }
+			toastView = toast
+			return toast
 		}()
-		toast.show(url: url, title: title)
+		view.show(title, shareURL: shareURL, dwell: dwell)
 	}
 
-	func dismissCopiedURLToast(animated: Bool = false) {
-		copiedURLToast?.dismiss(animated: animated)
+	func dismissToast(animated: Bool = false) {
+		toastView?.dismiss(animated: animated)
 	}
 
 	var isCommandPaletteVisible: Bool {
@@ -252,7 +252,7 @@ class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMenuItemV
 			case .copyURL:
 				guard let url = activePageURL else { return }
 				NSPasteboard.copyString(url.absoluteString)
-				showCopiedURLToast(for: url)
+				showToast("Copied Current URL", shareURL: url)
 			case .translatePage:
 				activeTargetWebView?.translation.toggleFromMenu()
 			case .focusAddress, .expandToTab: break

@@ -111,6 +111,86 @@ final class BrowserStore {
 		}
 	}
 
+	var isPristineSeeded: Bool {
+		guard profiles.count == 1, spaces.count == 1,
+		      profiles[0].name == "Personal", spaces[0].name == "Personal",
+		      tabs.isEmpty, folders.isEmpty
+		else { return false }
+		return readDB(default: false) { try HistoryVisit.fetchCount($0) == 0 }
+	}
+
+	func commitImport(
+		reusedProfile: (id: Profile.ID, name: String)? = nil,
+		replaceSeededSpace: Bool = false,
+		profiles newProfiles: [Profile],
+		spaces newSpaces: [Space],
+		folders newFolders: [Folder],
+		tabs newTabs: [TabRecord],
+		selectingSpaceID: Space.ID? = nil
+	) throws {
+		guard let database else { return }
+		let spaceToDelete = replaceSeededSpace && isPristineSeeded ? spaces.first?.id : nil
+		let spaceOrderOffset = spaceToDelete != nil ? 0 : nextSortOrder(in: spaces.map(\.sortOrder))
+		let adjustedSpaces = newSpaces.enumerated().map { idx, space in
+			var copy = space
+			copy.sortOrder = spaceOrderOffset + idx
+			return copy
+		}
+
+		try database.write { db in
+			if let reused = reusedProfile, profiles[id: reused.id]?.name != reused.name {
+				try Profile.find(reused.id).update { $0.name = #bind(reused.name) }.execute(db)
+			}
+			for profile in newProfiles {
+				try Profile.insert { profile }.execute(db)
+			}
+			if let spaceToDelete {
+				try Space.find(spaceToDelete).delete().execute(db)
+			}
+			for space in adjustedSpaces {
+				try Space.insert { space }.execute(db)
+			}
+			for folder in newFolders {
+				try Folder.insert { folder }.execute(db)
+			}
+			for tab in newTabs {
+				try TabRecord.insert { tab }.execute(db)
+			}
+		}
+
+		if let reused = reusedProfile {
+			profiles[id: reused.id]?.name = reused.name
+		}
+		for profile in newProfiles {
+			profiles[id: profile.id] = profile
+		}
+		if let spaceToDelete {
+			spaces.remove(id: spaceToDelete)
+		}
+		for space in adjustedSpaces {
+			spaces[id: space.id] = space
+		}
+		if !newFolders.isEmpty {
+			var nextFolders = folders
+			for folder in newFolders {
+				nextFolders[id: folder.id] = folder
+			}
+			nextFolders.sort { $0.sortOrder < $1.sortOrder }
+			folders = nextFolders
+		}
+		if !newTabs.isEmpty {
+			var nextTabs = tabs
+			for tab in newTabs {
+				nextTabs[id: tab.id] = tab
+			}
+			nextTabs.sort { $0.sortOrder < $1.sortOrder }
+			tabs = nextTabs
+		}
+		if let selectingSpaceID, spaces[id: selectingSpaceID] != nil {
+			selectSpace(selectingSpaceID)
+		}
+	}
+
 	private init(inMemoryProfile profile: Profile, space: Space) {
 		database = nil
 		profiles = [profile]; spaces = [space]

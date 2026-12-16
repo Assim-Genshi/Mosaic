@@ -15,10 +15,17 @@ final class SidebarNode: NSObject {
 @MainActor
 private final class SidebarScrollView: NSScrollView {
 	var onScrollWheel: ((NSEvent) -> Bool)?
+	var onScrollChanged: (() -> Void)?
+
 	override func scrollWheel(with event: NSEvent) {
 		if onScrollWheel?(event) != true {
 			super.scrollWheel(with: event)
 		}
+	}
+
+	override func reflectScrolledClipView(_ cView: NSClipView) {
+		super.reflectScrolledClipView(cView)
+		onScrollChanged?()
 	}
 }
 
@@ -109,6 +116,19 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 	private var activeAnimationCleanup: (() -> Void)?
 	var isDirty = false
 
+	private(set) var hasBottomOverflow = false
+
+	private func syncBottomOverflow() {
+		let overflow: Bool = if scrollView.bounds.height > 0, outlineView.numberOfRows > 0 {
+			outlineView.rect(ofRow: outlineView.numberOfRows - 1).maxY - outlineView.intercellSpacing.height / 2 > scrollView.documentVisibleRect.maxY + 1
+		} else {
+			false
+		}
+		guard overflow != hasBottomOverflow else { return }
+		hasBottomOverflow = overflow
+		sidebar?.updateBottomBarDivider(for: self)
+	}
+
 	private var isTransitioning: Bool {
 		selectionOverride != .live
 	}
@@ -159,6 +179,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 			outlineView.frame.size.width = clipWidth
 			outlineView.tile()
 		}
+		syncBottomOverflow()
 	}
 
 	// MARK: - Space & Transition Lifecycle
@@ -341,6 +362,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		} else if outlineView.selectedRow >= 0 {
 			outlineView.deselectAll(nil)
 		}
+		syncBottomOverflow()
 	}
 
 	private func clearActiveAnimation() {
@@ -408,105 +430,101 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 
 		animationGeneration &+= 1
 		let gen = animationGeneration
-		CATransaction.begin()
-		CATransaction.setCompletionBlock { [weak self] in
-			MainActor.assumeIsolated {
-				guard let self, self.animationGeneration == gen else { return }
-				self.clearActiveAnimation()
-			}
-		}
-
-		// 1. Surviving rows glide from oldY → newY.
-		for entry in newRows {
-			guard let oldRect = oldRects[entry.kind], abs(oldRect.minY - entry.rect.minY) > 0.5,
-			      entry.rect.intersects(visibleRect) || oldRect.intersects(visibleRect),
-			      let layer = rowLayer(at: entry.row) else { continue }
-			layer.animate("transform.translation.y", from: oldRect.minY - entry.rect.minY, to: CGFloat(0), duration: duration, timing: timing, key: "outlineSlide")
-			animatedLayers.append(layer)
-		}
-
-		// 2. Inserted rows: pinned section fades in place; folders pull down from a top-clipped drawer.
-		if !insertedRows.isEmpty {
-			let originY = insertedRows[0].rect.minY
-			let width = outlineView.bounds.width
-			var runHeight: [Int: CGFloat] = [:]
-			if !isPinned {
-				var cumulative: CGFloat = 0, runStart = 0
-				for i in insertedRows.indices {
-					cumulative += insertedRows[i].rect.height
-					if i + 1 == insertedRows.count || insertedRows[i + 1].row != insertedRows[i].row + 1 {
-						for j in runStart...i { runHeight[insertedRows[j].row] = cumulative }
-						runStart = i + 1
-					}
-				}
-			}
-			for entry in insertedRows where entry.rect.intersects(visibleRect) {
-				guard let layer = rowLayer(at: entry.row) else { continue }
-				if isPinned {
-					layer.animate("opacity", from: Float(0), to: Float(1), duration: duration, timing: timing, key: "outlineFade")
-				} else {
-					let travelH = runHeight[entry.row] ?? entry.rect.height
-					let localY = entry.rect.minY - originY
-					layer.animate("transform.translation.y", from: -travelH, to: CGFloat(0), duration: duration, timing: timing, key: "outlineSlide")
-					let mask = CALayer()
-					mask.backgroundColor = NSColor.white.cgColor
-					mask.anchorPoint = .zero
-					mask.bounds = CGRect(x: 0, y: 0, width: width + 32, height: entry.rect.height + travelH)
-					mask.position = CGPoint(x: -16, y: -localY)
-					layer.mask = mask
-					mask.animate("position.y", from: travelH - localY, to: -localY, duration: duration, timing: timing, key: "outlineMask")
-				}
+		CATransaction.animate({
+			// 1. Surviving rows glide from oldY → newY.
+			for entry in newRows {
+				guard let oldRect = oldRects[entry.kind], abs(oldRect.minY - entry.rect.minY) > 0.5,
+				      entry.rect.intersects(visibleRect) || oldRect.intersects(visibleRect),
+				      let layer = rowLayer(at: entry.row) else { continue }
+				layer.animate("transform.translation.y", from: oldRect.minY - entry.rect.minY, to: CGFloat(0), duration: duration, timing: timing, key: "outlineSlide")
 				animatedLayers.append(layer)
 			}
-		}
 
-		// 3. Collapsing rows: titles vanish immediately; cloned icons slide straight upward into originY.
-		if isCollapsing, let originY = removedRects.values.map(\.minY).min(), let maxY = removedRects.values.map(\.maxY).max() {
-			let clipH = maxY - originY
-			let width = outlineView.bounds.width
-			let clipView = FlippedView(frame: CGRect(x: 0, y: originY, width: width, height: clipH))
-			clipView.wantsLayer = true
-			clipView.layer?.masksToBounds = true
-			clipView.layer?.zPosition = -1
-
-			let iconStack = FlippedView(frame: CGRect(x: 0, y: -clipH, width: width, height: clipH))
-			iconStack.wantsLayer = true
-			for kind in removedRects.keys {
-				guard let (src, frame) = oldIcons[kind] else { continue }
-				let copy = NSImageView(frame: frame.offsetBy(dx: 0, dy: -originY))
-				copy.wantsLayer = true
-				copy.image = src.image
-				copy.symbolConfiguration = src.symbolConfiguration
-				copy.contentTintColor = src.contentTintColor
-				copy.imageScaling = src.imageScaling
-				if let r = src.layer?.cornerRadius, r > 0 {
-					copy.styleRounded(radius: r, clips: src.layer?.masksToBounds ?? true)
+			// 2. Inserted rows: pinned section fades in place; folders pull down from a top-clipped drawer.
+			if !insertedRows.isEmpty {
+				let originY = insertedRows[0].rect.minY
+				let width = outlineView.bounds.width
+				var runHeight: [Int: CGFloat] = [:]
+				if !isPinned {
+					var cumulative: CGFloat = 0, runStart = 0
+					for i in insertedRows.indices {
+						cumulative += insertedRows[i].rect.height
+						if i + 1 == insertedRows.count || insertedRows[i + 1].row != insertedRows[i].row + 1 {
+							for j in runStart...i { runHeight[insertedRows[j].row] = cumulative }
+							runStart = i + 1
+						}
+					}
 				}
-				iconStack.addSubview(copy)
-			}
-			clipView.addSubview(iconStack)
-			outlineView.addSubview(clipView)
-			collapseOverlay = clipView
-
-			iconStack.layer?.animate("transform.translation.y", from: clipH, to: CGFloat(0), duration: duration, timing: timing, key: "drawerSlide")
-			if isPinned {
-				iconStack.alphaValue = 0
-				iconStack.layer?.animate("opacity", from: Float(1), to: Float(0), duration: duration, timing: timing, key: "drawerFade")
-			}
-		}
-
-		activeAnimationCleanup = {
-			CATransaction.withoutAnimation {
-				for layer in animatedLayers {
-					layer.removeAnimation(forKey: "outlineSlide")
-					layer.removeAnimation(forKey: "outlineFade")
-					layer.mask?.removeAllAnimations()
-					layer.mask = nil
+				for entry in insertedRows where entry.rect.intersects(visibleRect) {
+					guard let layer = rowLayer(at: entry.row) else { continue }
+					if isPinned {
+						layer.animate("opacity", from: Float(0), to: Float(1), duration: duration, timing: timing, key: "outlineFade")
+					} else {
+						let travelH = runHeight[entry.row] ?? entry.rect.height
+						let localY = entry.rect.minY - originY
+						layer.animate("transform.translation.y", from: -travelH, to: CGFloat(0), duration: duration, timing: timing, key: "outlineSlide")
+						let mask = CALayer()
+						mask.backgroundColor = NSColor.white.cgColor
+						mask.anchorPoint = .zero
+						mask.bounds = CGRect(x: 0, y: 0, width: width + 32, height: entry.rect.height + travelH)
+						mask.position = CGPoint(x: -16, y: -localY)
+						layer.mask = mask
+						mask.animate("position.y", from: travelH - localY, to: -localY, duration: duration, timing: timing, key: "outlineMask")
+					}
+					animatedLayers.append(layer)
 				}
-				collapseOverlay?.removeFromSuperview()
 			}
+
+			// 3. Collapsing rows: titles vanish immediately; cloned icons slide straight upward into originY.
+			if isCollapsing, let originY = removedRects.values.map(\.minY).min(), let maxY = removedRects.values.map(\.maxY).max() {
+				let clipH = maxY - originY
+				let width = outlineView.bounds.width
+				let clipView = FlippedView(frame: CGRect(x: 0, y: originY, width: width, height: clipH))
+				clipView.wantsLayer = true
+				clipView.layer?.masksToBounds = true
+				clipView.layer?.zPosition = -1
+
+				let iconStack = FlippedView(frame: CGRect(x: 0, y: -clipH, width: width, height: clipH))
+				iconStack.wantsLayer = true
+				for kind in removedRects.keys {
+					guard let (src, frame) = oldIcons[kind] else { continue }
+					let copy = NSImageView(frame: frame.offsetBy(dx: 0, dy: -originY))
+					copy.wantsLayer = true
+					copy.image = src.image
+					copy.symbolConfiguration = src.symbolConfiguration
+					copy.contentTintColor = src.contentTintColor
+					copy.imageScaling = src.imageScaling
+					if let r = src.layer?.cornerRadius, r > 0 {
+						copy.styleRounded(radius: r, clips: src.layer?.masksToBounds ?? true)
+					}
+					iconStack.addSubview(copy)
+				}
+				clipView.addSubview(iconStack)
+				outlineView.addSubview(clipView)
+				collapseOverlay = clipView
+
+				iconStack.layer?.animate("transform.translation.y", from: clipH, to: CGFloat(0), duration: duration, timing: timing, key: "drawerSlide")
+				if isPinned {
+					iconStack.alphaValue = 0
+					iconStack.layer?.animate("opacity", from: Float(1), to: Float(0), duration: duration, timing: timing, key: "drawerFade")
+				}
+			}
+
+			activeAnimationCleanup = {
+				CATransaction.withoutAnimation {
+					for layer in animatedLayers {
+						layer.removeAnimation(forKey: "outlineSlide")
+						layer.removeAnimation(forKey: "outlineFade")
+						layer.mask?.removeAllAnimations()
+						layer.mask = nil
+					}
+					collapseOverlay?.removeFromSuperview()
+				}
+			}
+		}) { [weak self] in
+			guard let self, self.animationGeneration == gen else { return }
+			self.clearActiveAnimation()
 		}
-		CATransaction.commit()
 	}
 
 	private func configureCell(_ cell: NSView, for kind: SidebarNode.Kind, activeID: UUID?, peeks: [UUID: ActivePeekIndicator]) {
@@ -567,6 +585,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		scrollView.automaticallyAdjustsContentInsets = false
 		scrollView.contentInsets.bottom = target
 		scrollView.scrollerInsets.bottom = target
+		syncBottomOverflow()
 	}
 
 	func folderAncestors(of startID: UUID?) -> [UUID] {
@@ -681,6 +700,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		outlineView.selectionHighlightStyle = .none; outlineView.focusRingType = .none
 		outlineView.indentationPerLevel = 15; outlineView.rowHeight = 37; outlineView.intercellSpacing = NSSize(width: 0, height: 4)
 		outlineView.dataSource = self; outlineView.delegate = self
+		outlineView.target = self; outlineView.action = #selector(outlineClicked(_:))
 		outlineView.contextMenuProvider = { [weak self] in self?.makeOutlineContextMenu(forRow: $0) }
 		outlineView.registerForDraggedTypes([mosaicTabDragPasteboardType])
 		outlineView.setDraggingSourceOperationMask(.move, forLocal: true)
@@ -688,6 +708,7 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 		scrollView.drawsBackground = false; scrollView.hasVerticalScroller = true; scrollView.hasHorizontalScroller = false
 		scrollView.horizontalScrollElasticity = .none; scrollView.autohidesScrollers = true; scrollView.borderType = .noBorder
 		scrollView.onScrollWheel = { [weak self] in self?.sidebar?.handleSidebarScrollWheel($0) ?? false }
+		scrollView.onScrollChanged = { [weak self] in self?.syncBottomOverflow() }
 		scrollView.documentView = outlineView
 
 		contentContainer.addSubviews(spaceHeaderRow, scrollView)
@@ -739,15 +760,22 @@ final class SpacePageView: NSView, NSOutlineViewDataSource, NSOutlineViewDelegat
 	}
 
 	func outlineView(_: NSOutlineView, shouldSelectItem item: Any) -> Bool {
-		guard let node = item as? SidebarNode else { return false }
+		guard let node = item as? SidebarNode, case .tab = node.kind else { return false }
+		return true
+	}
+
+	@objc private func outlineClicked(_ sender: NSOutlineView) {
+		let row = sender.clickedRow
+		guard row >= 0, let node = sender.item(atRow: row) as? SidebarNode else { return }
 		switch node.kind {
-			case .divider: return false
-			case .newTabButton: sidebar?.host?.presentCommandPalette(mode: .newTab); return false
 			case let .folder(id):
-				store.setFolderExpanded(id, isExpanded: !(store.folders[id: id]?.isExpanded ?? true))
+				guard let folder = store.folders[id: id] else { return }
+				store.setFolderExpanded(id, isExpanded: !folder.isExpanded)
 				reloadOutline()
-				return false
-			case .tab: return true
+			case .newTabButton:
+				sidebar?.host?.presentCommandPalette(mode: .newTab)
+			case .divider, .tab:
+				break
 		}
 	}
 

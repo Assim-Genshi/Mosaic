@@ -235,7 +235,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		loadingIndicator.retarget(nil)
 		sidebarLayout.cancelAnimationIfNeeded()
 		dismissCommandPalette(restoreFocus: false)
-		dismissCopiedURLToast()
+		dismissToast()
 		sidebarController.dismissTransientUI()
 		if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.dataSource === self {
 			panel.close()
@@ -302,15 +302,34 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 		allWebDelegates.forEach { $0.syncContentRuleLists(force: force) }
 	}
 
-	func performLaunchCeremony(_ ceremony: LaunchCeremony) {
-		guard !isPrivate, ceremony != .none else { return }
-		UpdateSwipeOverlayView.play(in: backgroundView) { [weak self] in
-			guard let self, case let .updated(version, releaseURL) = ceremony else { return }
-			Task { @MainActor [weak self] in
-				try? await Task.sleep(for: .milliseconds(340))
-				self?.updater?.revealUpdatedHint(version: version, releaseURL: releaseURL)
-			}
+	func present(launchCeremony ceremony: LaunchCeremony) {
+		guard !isPrivate, ceremony != .none else {
+			present()
+			return
 		}
+		let slideIn = if case .updated(_, true) = ceremony { true } else { false }
+		UpdateRelaunchTransition.playLaunch(
+			window: window,
+			hostView: backgroundView,
+			slideIn: slideIn,
+			present: { self.present() }
+		) { [weak self] in
+			guard let self, case let .updated(releaseURL, _) = ceremony else { return }
+			try? await Task.sleep(for: .milliseconds(340))
+			self.updater?.revealUpdatedHint(releaseURL: releaseURL)
+		}
+	}
+
+	func performUpdateExit(alongside work: @escaping @MainActor () async -> Void) async {
+		guard !isPrivate, let window else {
+			await work()
+			return
+		}
+		await UpdateRelaunchTransition.playExit(
+			of: window,
+			webView: pageOverlay.isHidden ? activeTargetWebView : nil,
+			alongside: work
+		)
 	}
 
 	private func buildHierarchy() {

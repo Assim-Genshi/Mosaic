@@ -1,6 +1,7 @@
 import os
 import AppKit
 import WebKit
+import Network
 import Testing
 import WebKitSPI
 import Foundation
@@ -75,6 +76,43 @@ extension LiveSuite {
 				#expect(await eventually { webView.pageError == nil && webView.lastMainFrameHTTPStatus == 200 && !webView.isLoading })
 				let text = try await webView.evaluateJavaScript("document.body.innerText", in: nil, contentWorld: .defaultClient) as? String
 				#expect(text?.contains("Back Online") == true)
+			}
+		}
+
+		@Test func `Reloading after stopping an uncommitted initial load retries the requested URL`() async throws {
+			let state = OSAllocatedUnfairLock(initialState: (attempts: 0, held: [NWConnection]()))
+			let server = try await LoopbackHTTPServer.startStreaming { _, conn in
+				let attempt = state.withLock { s -> Int in
+					s.attempts += 1
+					if s.attempts == 1 {
+						s.held.append(conn)
+					}
+					return s.attempts
+				}
+				if attempt > 1 {
+					let reply = LoopbackHTTPServer.response(body: "<html><body><h1>Recovered After Stop</h1></body></html>")
+					conn.send(content: reply, completion: .contentProcessed { _ in conn.cancel() })
+				}
+			}
+			defer {
+				state.withLock { $0.held }.forEach { $0.cancel() }
+				server.stop()
+			}
+
+			try await withWebView { webView, _, _ in
+				let targetURL = server.url("/slow")
+				webView.loadNavigableURL(targetURL)
+				#expect(await eventually { state.withLock { $0.attempts >= 1 } })
+
+				webView.stopLoading()
+				#expect(await eventually { !webView.isLoading })
+				#expect(webView.url == nil && webView.pageError == nil)
+
+				#expect(webView.reload() != nil)
+				await webView.waitUntilLoaded(timeout: .seconds(5))
+				#expect(webView.url == targetURL && webView.pageError == nil && state.withLock { $0.attempts == 2 })
+				let text = try await webView.evaluateJavaScript("document.body.innerText", in: nil, contentWorld: .defaultClient) as? String
+				#expect(text?.contains("Recovered After Stop") == true)
 			}
 		}
 

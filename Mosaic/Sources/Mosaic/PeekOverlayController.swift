@@ -177,7 +177,7 @@ final class PeekOverlayController: NSViewController {
 		if let originScreenPoint, let sourceWebView, sourceWebView.window === container.window {
 			transitionTask = Task { @MainActor [weak self, weak container, weak backgroundViewport, weak sourceWebView] in
 				guard let self, let container, let backgroundViewport, let sourceWebView else { return }
-				let captured = await Self.withTimeout(milliseconds: 50) {
+				let captured = await withTimeout(.milliseconds(50)) {
 					await Self.captureClickedElement(in: sourceWebView, atScreenPoint: originScreenPoint, relativeTo: container)
 				}
 				guard !Task.isCancelled, self.phase == .active else { return }
@@ -358,7 +358,7 @@ final class PeekOverlayController: NSViewController {
 			let snapWidth = min(startRect.width, 960)
 			transitionTask = Task { @MainActor [weak self] in
 				guard let self else { return }
-				let snap = await Self.withTimeout(milliseconds: 45) { [weak self] in
+				let snap = await withTimeout(.milliseconds(45)) { [weak self] in
 					await self?.webView.snapshot(width: snapWidth)
 				}
 				guard !Task.isCancelled, self.phase != .cleanedUp else { return }
@@ -393,15 +393,14 @@ final class PeekOverlayController: NSViewController {
 		activeMorph = morph
 		let spring = CASpringAnimation.make(stiffness: 740, damping: 47, maxDuration: maxDuration)
 
-		CATransaction.begin()
-		CATransaction.setCompletionBlock { MainActor.assumeIsolated {
+		CATransaction.animate({
+			morph.animate(from: fromRect, to: toRect, fromRadius: fromRadius, toRadius: toRadius, spring: spring)
+			configureFade(morph, spring.duration)
+		}) {
 			if self.morphToken == token {
 				onComplete()
 			}
-		} }
-		morph.animate(from: fromRect, to: toRect, fromRadius: fromRadius, toRadius: toRadius, spring: spring)
-		configureFade(morph, spring.duration)
-		CATransaction.commit()
+		}
 	}
 
 	func finishDismissImmediately() {
@@ -419,25 +418,6 @@ final class PeekOverlayController: NSViewController {
 
 	private func clearMorph() {
 		activeMorph?.host.removeFromSuperlayer(); activeMorph = nil
-	}
-
-	private static func withTimeout<T>(milliseconds: UInt64, operation: @escaping @MainActor () async -> T?) async -> T? {
-		var result: T?
-		await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-			var done = false
-			var opTask: Task<Void, Never>?
-			var timerTask: Task<Void, Never>?
-			let finish: @MainActor (T?) -> Void = { value in
-				guard !done else { return }
-				done = true; result = value; opTask?.cancel(); timerTask?.cancel(); cont.resume()
-			}
-			opTask = Task { @MainActor in finish(await operation()) }
-			timerTask = Task { @MainActor in
-				try? await Task.sleep(for: .milliseconds(milliseconds))
-				finish(nil)
-			}
-		}
-		return result
 	}
 
 	private func finishCleanup() {

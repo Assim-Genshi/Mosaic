@@ -85,11 +85,13 @@ final class SidebarContainerController: NSObject {
 	private let isPrivate: Bool
 	private weak var window: NSWindow?
 	private weak var backgroundView: NSView?
+	private weak var contentHost: NSView?
 	private weak var liveResizingWebView: MosaicWebView?
 
 	private var contentLeadingConstraint: Constraint?
 	private var sidebarWidthConstraint: Constraint?
 	private var slideAnimation: SlideAnimation?
+	private var isFloatingChrome = false
 	private(set) var openProgress: CGFloat = 1
 	private(set) var isHoverSidebarVisible = false
 
@@ -163,6 +165,7 @@ final class SidebarContainerController: NSObject {
 	func install(in backgroundView: NSView, window: NSWindow?, contentHost: NSView, sidebarView: NSView) {
 		self.window = window
 		self.backgroundView = backgroundView
+		self.contentHost = contentHost
 
 		hoverEdgeStrip.isHidden = true
 		hoverEdgeStrip.onHoverChanged = { [weak self] inside in
@@ -170,13 +173,14 @@ final class SidebarContainerController: NSObject {
 				self?.showHoverSidebar()
 			}
 		}
-		sidebarContainer.applyDropShadow(alpha: 0.42, radius: 18, offset: NSSize(width: 4, height: 0))
+		sidebarContainer.wantsLayer = true
 		sidebarContainer.onHoverChanged = { [weak self] inside in
 			guard let self, !inside, self.isHoverSidebarVisible, !self.preventsHoverCollapse() else { return }
 			self.hideHoverSidebar()
 		}
 		sidebarBackground.styleRounded(radius: 12, borderWidth: 0.5, clips: true)
 		sidebarBackground.layer?.maskedCorners = [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
+		sidebarBackground.isHidden = true
 		sidebarContainer.addSubviews(sidebarBackground, sidebarView)
 		sidebarBackground.pinEdges(to: sidebarContainer)
 		sidebarView.pinEdges(to: sidebarContainer)
@@ -190,7 +194,7 @@ final class SidebarContainerController: NSObject {
 			}
 		}
 
-		backgroundView.addSubviews(contentHost, hoverEdgeStrip, sidebarContainer, resizeHandle)
+		backgroundView.addSubviews(sidebarContainer, contentHost, hoverEdgeStrip, resizeHandle)
 		contentHost.snp.makeConstraints {
 			contentLeadingConstraint = $0.leading.equalToSuperview().offset(Self.defaultSidebarWidth).constraint
 			$0.trailing.top.bottom.equalToSuperview()
@@ -256,10 +260,19 @@ final class SidebarContainerController: NSObject {
 	// MARK: - Live-Resize Slide Transition & Layout
 
 	private func setFloatingChrome(_ floating: Bool) {
-		let willRevealBackground = floating && sidebarBackground.isHidden
-		sidebarContainer.layer?.shadowOpacity = floating ? 1 : 0
+		guard isFloatingChrome != floating else { return }
+		isFloatingChrome = floating
+		if floating {
+			backgroundView?.addSubview(sidebarContainer, positioned: .above, relativeTo: hoverEdgeStrip)
+			sidebarContainer.applyDropShadow(alpha: 0.42, radius: 18, offset: NSSize(width: 4, height: 0))
+		} else {
+			if let contentHost {
+				backgroundView?.addSubview(sidebarContainer, positioned: .below, relativeTo: contentHost)
+			}
+			sidebarContainer.clearDropShadow()
+		}
 		sidebarBackground.isHidden = !floating
-		if willRevealBackground {
+		if floating {
 			onWillShowSidebarBackground()
 		}
 	}

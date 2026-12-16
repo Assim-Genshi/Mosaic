@@ -187,12 +187,11 @@ final class SidebarDownloadsTrayView: NSView {
 		group.duration = min(0.56, max(0.40, 0.38 + Double(distance) / 4200.0))
 		group.fillMode = .forwards; group.isRemovedOnCompletion = false
 
-		CATransaction.begin()
-		CATransaction.setCompletionBlock { [weak badge] in
-			MainActor.assumeIsolated { badge?.removeFromSuperlayer(); onLand() }
+		CATransaction.animate({
+			badge.add(group, forKey: "downloadDropArc")
+		}) { [weak badge] in
+			badge?.removeFromSuperlayer(); onLand()
 		}
-		badge.add(group, forKey: "downloadDropArc")
-		CATransaction.commit()
 	}
 
 	func refreshIfVisible() {
@@ -265,39 +264,35 @@ final class SidebarDownloadsTrayView: NSView {
 		}
 
 		let fadeCurve = CAMediaTimingFunction(name: visible ? .easeOut : .easeIn)
-		CATransaction.begin()
-		if !visible {
-			CATransaction.setCompletionBlock { [weak self] in
-				MainActor.assumeIsolated {
-					guard let self, self.animationToken == token else { return }
-					self.isHidden = true
-					CATransaction.withoutAnimation { self.resetRowLayers(self.rowsStack.arrangedSubviews) }
+		let onComplete: (@MainActor () -> Void)? = visible ? nil : { @MainActor [weak self] in
+			guard let self, self.animationToken == token else { return }
+			self.isHidden = true
+			CATransaction.withoutAnimation { self.resetRowLayers(self.rowsStack.arrangedSubviews) }
+		}
+		CATransaction.animate({
+			scrimLayer.animate(
+				"opacity", from: midAnimation ? nil : Float(visible ? 0 : 1), to: Float(visible ? 1 : 0),
+				duration: visible ? (reduceMotion ? 0.14 : 0.22) : 0.12,
+				timing: visible ? .mosaicEaseOut : fadeCurve, key: "tray.opacity"
+			)
+			for (index, row) in views.enumerated() {
+				guard let layer = row.layer else { continue }
+				let step = views.count - index
+				layer.animate(
+					"opacity", from: midAnimation ? nil : Float(visible ? 0 : 1), to: Float(visible ? 1 : 0),
+					duration: visible ? (reduceMotion ? 0.14 : 0.18 + Double(step) * 0.015) : 0.11,
+					timing: fadeCurve, key: "tray.opacity"
+				)
+				if !reduceMotion {
+					layer.animate(
+						"transform.translation.y", from: midAnimation ? nil : (visible ? -CGFloat(step) * 20 : 0),
+						to: visible ? 0 : -CGFloat(step) * 16,
+						duration: visible ? 0.20 + Double(step) * 0.028 : 0.12,
+						timing: visible ? Self.enterMoveCurve : Self.exitMoveCurve, key: "tray.y"
+					)
 				}
 			}
-		}
-		scrimLayer.animate(
-			"opacity", from: midAnimation ? nil : Float(visible ? 0 : 1), to: Float(visible ? 1 : 0),
-			duration: visible ? (reduceMotion ? 0.14 : 0.22) : 0.12,
-			timing: visible ? .mosaicEaseOut : fadeCurve, key: "tray.opacity"
-		)
-		for (index, row) in views.enumerated() {
-			guard let layer = row.layer else { continue }
-			let step = views.count - index
-			layer.animate(
-				"opacity", from: midAnimation ? nil : Float(visible ? 0 : 1), to: Float(visible ? 1 : 0),
-				duration: visible ? (reduceMotion ? 0.14 : 0.18 + Double(step) * 0.015) : 0.11,
-				timing: fadeCurve, key: "tray.opacity"
-			)
-			if !reduceMotion {
-				layer.animate(
-					"transform.translation.y", from: midAnimation ? nil : (visible ? -CGFloat(step) * 20 : 0),
-					to: visible ? 0 : -CGFloat(step) * 16,
-					duration: visible ? 0.20 + Double(step) * 0.028 : 0.12,
-					timing: visible ? Self.enterMoveCurve : Self.exitMoveCurve, key: "tray.y"
-				)
-			}
-		}
-		CATransaction.commit()
+		}, onComplete: onComplete)
 	}
 
 	fileprivate func setInteractionState(menuOpen: Bool? = nil, dragging: Bool? = nil) {
@@ -474,6 +469,7 @@ private final class DownloadTrayRowView: ClickableView, NSDraggingSource {
 
 	func applyPalette(_ palette: SpacePalette) {
 		self.palette = palette
+		iconView.layer?.borderColor = palette.overlay(dark: 0.14, light: 0.10).cgColor
 		titleLabel.textColor = palette.primaryText
 		subtitleLabel.textColor = palette.secondaryText
 		updateHighlight()

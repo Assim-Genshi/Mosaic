@@ -13,9 +13,7 @@ final class ConcentricViewportView: NSView {
 				contentView.styleRounded(radius: cornerRadius, border: NSColor.white.withAlphaComponent(0.09), borderWidth: 0.5, clips: true)
 				updateRoundedShadowPath(radius: cornerRadius)
 			} else {
-				shadow = nil
-				layer?.shadowOpacity = 0
-				layer?.shadowPath = nil
+				clearDropShadow()
 				contentView.layer?.cornerRadius = 0
 				contentView.layer?.borderWidth = 0
 			}
@@ -253,7 +251,7 @@ extension NSColor {
 	var isDarkTint: Bool {
 		let srgb = colorSpace == .sRGB ? self : usingColorSpace(.sRGB)
 		guard let srgb else { return true }
-		return 0.2126 * srgb.redComponent + 0.7152 * srgb.greenComponent + 0.0722 * srgb.blueComponent < 0.52
+		return SpaceTheme.isDarkRGB(r: srgb.redComponent, g: srgb.greenComponent, b: srgb.blueComponent)
 	}
 
 	static func color(alpha: CGFloat, dark: Bool) -> NSColor {

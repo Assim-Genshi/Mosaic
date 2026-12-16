@@ -396,7 +396,7 @@ extension MosaicWebViewDelegate {
 			guard let url else { return }
 			NSPasteboard.copyString(url.absoluteString)
 			if url.isHTTPOrHTTPS, let controller = self?.hostWindow()?.windowController as? BrowserWindowController {
-				controller.showCopiedURLToast(for: url, title: toast)
+				controller.showToast(toast, shareURL: url)
 			}
 		}
 	}

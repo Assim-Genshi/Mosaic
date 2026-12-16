@@ -48,24 +48,24 @@ extension CoreSuite {
 				$lastLaunchedVersion.withLock { $0 = "" }
 				$pendingUpdatedReleaseURL.withLock { $0 = "" }
 				let firstRun = AppUpdater(currentVersionString: "1.0", stagingDirectory: tempDir)
-				#expect(firstRun.evaluateLaunchCeremony() == .firstRun)
+				#expect(firstRun.evaluateLaunchCeremony(isUpdateRelaunch: false) == .firstRun)
 				#expect(lastLaunchedVersion == "1.0" && firstRun.hint == nil)
 
 				let normal = AppUpdater(currentVersionString: "1.0", stagingDirectory: tempDir)
-				#expect(normal.evaluateLaunchCeremony() == .none && normal.hint == nil)
+				#expect(normal.evaluateLaunchCeremony(isUpdateRelaunch: true) == .none && normal.hint == nil)
 
 				$pendingUpdatedReleaseURL.withLock { $0 = Self.releaseURL.absoluteString }
 				let updated = AppUpdater(currentVersionString: "1.1.0", stagingDirectory: tempDir)
-				#expect(updated.evaluateLaunchCeremony() == .updated(version: "1.1.0", releaseURL: Self.releaseURL))
+				#expect(updated.evaluateLaunchCeremony(isUpdateRelaunch: true) == .updated(releaseURL: Self.releaseURL, animatedRelaunch: true))
 				#expect(lastLaunchedVersion == "1.1.0" && pendingUpdatedReleaseURL.isEmpty && updated.hint == nil)
 
-				updated.revealUpdatedHint(version: "1.1.0", releaseURL: Self.releaseURL)
-				#expect(updated.hint == .updated(version: "1.1.0", releaseURL: Self.releaseURL))
+				updated.revealUpdatedHint(releaseURL: Self.releaseURL)
+				#expect(updated.hint == .updated(releaseURL: Self.releaseURL))
 				updated.dismissUpdatedHint()
 				#expect(updated.hint == nil)
 
 				let manual = AppUpdater(currentVersionString: "1.2.0", stagingDirectory: tempDir)
-				#expect(manual.evaluateLaunchCeremony() == .updated(version: "1.2.0", releaseURL: AppUpdater.defaultReleaseURL(for: "1.2.0")))
+				#expect(manual.evaluateLaunchCeremony(isUpdateRelaunch: false) == .updated(releaseURL: AppUpdater.defaultReleaseURL(for: "1.2.0"), animatedRelaunch: false))
 			}
 		}
 
@@ -81,9 +81,12 @@ extension CoreSuite {
 				try JSONEncoder().encode(staged).write(to: tempDir.appending(path: "staged.json"))
 
 				$lastLaunchedVersion.withLock { $0 = "1.0" }
-				let updater = AppUpdater(currentVersionString: "1.0", stagingDirectory: tempDir)
+				let translocated = URL(fileURLWithPath: "/private/var/folders/xx/AppTranslocation/ABC/d/Mosaic.app")
+				let updater = AppUpdater(currentVersionString: "1.0", bundleURL: translocated, stagingDirectory: tempDir)
 				#expect(updater.evaluateLaunchCeremony() == .none)
-				#expect(updater.hint == .available(version: "1.2.0"))
+				#expect(updater.hint == .available)
+				#expect(updater.restartAndUpdate() == Self.releaseURL)
+				#expect(!updater.isRestartingForUpdate)
 
 				$lastLaunchedVersion.withLock { $0 = "1.2.0" }
 				let currentUpdater = AppUpdater(currentVersionString: "1.2.0", stagingDirectory: tempDir)

@@ -127,6 +127,8 @@ final class SidebarViewController: NSViewController {
 	private let siteControlsButton = HoverIconButton(cornerRadius: 6)
 
 	private let spaceCarouselClipView = NSView()
+	private let bottomBarDivider = NSView()
+	private var isBottomBarDividerShown = false
 	private var cachedPages: [UUID: SpacePageView] = [:]
 	private var activePage: SpacePageView?
 	private let spaceBarStack = NSStackView.make(.horizontal, spacing: 6)
@@ -135,8 +137,8 @@ final class SidebarViewController: NSViewController {
 	private(set) lazy var downloadsTray = SidebarDownloadsTrayView(downloadManager: downloadManager, includePrivate: store.isPrivate)
 	private let footerBackdrop = SidebarFooterBackdropView()
 	private let agentPopover = SidebarAgentPopoverOverlay()
-	private let updateHintView = SidebarUpdateHintView()
-	private var footerAboveUpdateHintConstraint: Constraint?
+	private var isUpdateHintInteracting = false
+	private var footerRestingHeight: CGFloat = 0
 	private lazy var footerHost: NSHostingView<SidebarFooterView> = {
 		let hosting = NSHostingView(rootView: makeFooterView())
 		hosting.sizingOptions = .intrinsicContentSize
@@ -159,7 +161,7 @@ final class SidebarViewController: NSViewController {
 	}
 
 	var preventsHoverSidebarCollapse: Bool {
-		downloadsTray.isInteracting || updateHintView.isInteracting || agentPopover.isVisible || activePopover?.popover.isShown == true || activeTransition?.isDragging == true || activePage?.isDraggingTab == true
+		downloadsTray.isInteracting || isUpdateHintInteracting || agentPopover.isVisible || activePopover?.popover.isShown == true || activeTransition?.isDragging == true || activePage?.isDraggingTab == true
 	}
 
 	var peekIndicators: [UUID: ActivePeekIndicator] = [:] {
@@ -199,7 +201,6 @@ final class SidebarViewController: NSViewController {
 	override func viewDidLayout() {
 		super.viewDidLayout()
 		updateAddressFadeMask()
-		syncFooterBackdropAndInsets()
 		toolbarAligner.align(in: view, barHeight: 32, minTop: 5, leadingGap: 10)
 	}
 
@@ -413,15 +414,12 @@ final class SidebarViewController: NSViewController {
 		_ transition: SpaceTransition, committedSpaceID: UUID?,
 		stripFrom: CGFloat, stripTo: CGFloat, favFrom: CGFloat = 0, favTo: CGFloat = 0, initialVelocity: CGFloat = 0
 	) {
-		CATransaction.begin()
-		CATransaction.setCompletionBlock { [weak self, weak transition] in
-			MainActor.assumeIsolated {
-				guard let self, let transition, self.activeTransition === transition else { return }
-				self.finishSpaceTransition(committedSpaceID: committedSpaceID)
-			}
+		CATransaction.animate({
+			transition.animateSettle(stripFrom: stripFrom, stripTo: stripTo, favFrom: favFrom, favTo: favTo, initialVelocity: initialVelocity)
+		}) { [weak self, weak transition] in
+			guard let self, let transition, self.activeTransition === transition else { return }
+			self.finishSpaceTransition(committedSpaceID: committedSpaceID)
 		}
-		transition.animateSettle(stripFrom: stripFrom, stripTo: stripTo, favFrom: favFrom, favTo: favTo, initialVelocity: initialVelocity)
-		CATransaction.commit()
 	}
 
 	private func finishSpaceTransition(committedSpaceID: UUID?) {
@@ -445,6 +443,7 @@ final class SidebarViewController: NSViewController {
 				}
 			}
 			setSpaceBarAlphas()
+			updateBottomBarDivider(animated: false)
 		}
 	}
 
@@ -564,6 +563,7 @@ final class SidebarViewController: NSViewController {
 		page.frame = spaceCarouselClipView.bounds
 		spaceCarouselClipView.addSubview(page)
 		activePage = page
+		updateBottomBarDivider(animated: false)
 		return page
 	}
 
@@ -613,8 +613,9 @@ final class SidebarViewController: NSViewController {
 			self.addSpaceButton.contentTintColor = palette.secondaryText
 			self.addSpaceButton.hoverFill = palette.hoverFill
 			self.downloadsTray.applyPalette(palette)
+			self.bottomBarDivider.layer?.backgroundColor = palette.hairline.cgColor
 			self.footerBackdrop.applyPalette(palette)
-			self.updateHintView.applyPalette(palette)
+			self.footerHost.appearance = NSAppearance(named: palette.isDark ? .darkAqua : .aqua)
 			self.addressBarLabel.applyPalette(palette)
 			for btn in [self.copyURLButton, self.siteControlsButton] {
 				btn.contentTintColor = toolbarTint
@@ -676,17 +677,8 @@ final class SidebarViewController: NSViewController {
 		}
 		observe { [weak self] in
 			guard let self else { return }
-			let agentLabel = self.store.sidebarAgentIndicatorLabel
-			_ = self.store.primaryNowPlaying
-			if agentLabel == nil, self.agentPopover.isVisible {
+			if self.store.sidebarAgentIndicatorLabel == nil, self.agentPopover.isVisible {
 				self.agentPopover.dismiss()
-			}
-			self.syncFooterBackdropAndInsets()
-		}
-		if let updater {
-			observe { [weak self] in
-				guard let self else { return }
-				self.updateHintView.setHint(updater.hint, animated: self.view.window?.isVisible == true)
 			}
 		}
 		if !store.isPrivate {
@@ -694,13 +686,8 @@ final class SidebarViewController: NSViewController {
 				_ = FaviconCache.shared.revision
 				guard let self else { return }
 				self.markInactivePagesDirty(includeActive: self.activeTransition != nil)
-				guard self.activeTransition == nil else { return }
-				guard let host = FaviconCache.shared.lastUpdatedHost else { self.activePage?.refreshVisibleTabCells(); return }
-				let matching = Set(self.store.tabs.elements.compactMap { tab in
-					[tab.url, tab.pinnedURL].contains { $0.flatMap(URL.init(string:))?.normalizedHost == host } ? tab.id : nil
-				})
-				if !matching.isEmpty {
-					self.activePage?.refreshVisibleTabCells(matching: matching)
+				if self.activeTransition == nil {
+					self.activePage?.refreshVisibleTabCells()
 				}
 			}
 		}
@@ -838,17 +825,6 @@ final class SidebarViewController: NSViewController {
 				self.host?.transientSidebarUIDidDismiss()
 			}
 		}
-		updateHintView.onRestartAndUpdate = { [weak self] in self?.updater?.restartAndUpdate() }
-		updateHintView.onOpenReleaseNotes = { [weak self] url in
-			guard let self else { return }
-			_ = self.store.openTab(url: url, kind: .today, select: true)
-			self.updater?.dismissUpdatedHint()
-		}
-		updateHintView.onDismissUpdated = { [weak self] in self?.updater?.dismissUpdatedHint() }
-		updateHintView.onLayoutImpactChanged = { [weak self] animated, duration, timing in
-			self?.syncFooterBackdropAndInsets(animated: animated, duration: duration, timing: timing)
-		}
-		updateHintView.onInteractionEnded = { [weak self] in self?.host?.transientSidebarUIDidDismiss() }
 		addSpaceButton.configureIcon(symbol: "plus", pointSize: 16, weight: .medium, tooltip: "New Space", size: 28) { [weak self] in
 			if let self {
 				self.presentSpaceEditor(editing: nil, relativeTo: self.addSpaceButton)
@@ -857,7 +833,9 @@ final class SidebarViewController: NSViewController {
 
 		spaceCarouselClipView.wantsLayer = true
 		spaceCarouselClipView.layer?.masksToBounds = true
-		view.addSubviews(toolbarStack, downloadsTray.anchorView, spaceBarStack, addSpaceButton, addressContainer, spaceCarouselClipView, footerBackdrop, footerHost, updateHintView, agentPopover, downloadsTray)
+		bottomBarDivider.wantsLayer = true
+		bottomBarDivider.layer?.opacity = 0
+		view.addSubviews(toolbarStack, downloadsTray.anchorView, spaceBarStack, addSpaceButton, addressContainer, spaceCarouselClipView, bottomBarDivider, footerBackdrop, footerHost, agentPopover, downloadsTray)
 
 		toolbarStack.snp.makeConstraints {
 			toolbarAligner.leadingConstraint = $0.leading.equalToSuperview().offset(toolbarAligner.lastLeading).constraint
@@ -872,23 +850,22 @@ final class SidebarViewController: NSViewController {
 		spaceCarouselClipView.snp.makeConstraints {
 			$0.leading.trailing.equalToSuperview()
 			$0.top.equalTo(addressContainer.snp.bottom).offset(4)
-			$0.bottom.equalTo(spaceBarStack.snp.top)
+			$0.bottom.equalTo(bottomBarDivider.snp.bottom)
+		}
+		bottomBarDivider.snp.makeConstraints {
+			$0.leading.trailing.equalToSuperview()
+			$0.top.equalTo(spaceBarStack.snp.top).offset(-11)
+			$0.height.equalTo(1)
 		}
 		footerBackdrop.snp.makeConstraints {
 			$0.leading.trailing.equalToSuperview()
 			$0.top.equalTo(footerHost.snp.top).offset(-SidebarFooterBackdropView.fadeHeight)
-			$0.bottom.equalTo(spaceBarStack.snp.top)
-		}
-		updateHintView.snp.makeConstraints {
-			$0.leading.trailing.equalToSuperview().inset(8)
-			$0.bottom.equalTo(spaceBarStack.snp.top).offset(-6)
+			$0.bottom.equalTo(bottomBarDivider.snp.bottom)
 		}
 		footerHost.snp.makeConstraints {
 			$0.leading.trailing.equalToSuperview().inset(8)
-			$0.bottom.equalTo(spaceBarStack.snp.top).offset(-6).priority(750)
-			footerAboveUpdateHintConstraint = $0.bottom.lessThanOrEqualTo(updateHintView.snp.top).offset(-6).constraint
+			$0.bottom.equalTo(bottomBarDivider.snp.top)
 		}
-		footerAboveUpdateHintConstraint?.deactivate()
 		agentPopover.snp.makeConstraints {
 			$0.leading.trailing.equalToSuperview().inset(8)
 			$0.bottom.equalTo(footerHost.snp.top).offset(-6)
@@ -896,7 +873,7 @@ final class SidebarViewController: NSViewController {
 		downloadsTray.snp.makeConstraints { $0.leading.trailing.equalToSuperview(); $0.bottom.equalTo(spaceBarStack.snp.top) }
 		downloadsTray.anchorView.snp.makeConstraints { $0.leading.equalToSuperview().inset(10); $0.centerY.equalTo(spaceBarStack) }
 		spaceBarStack.snp.makeConstraints {
-			$0.centerX.equalToSuperview(); $0.bottom.equalToSuperview().inset(9); $0.height.equalTo(28)
+			$0.centerX.equalToSuperview(); $0.bottom.equalToSuperview().inset(11); $0.height.equalTo(28)
 			$0.leading.greaterThanOrEqualTo(downloadsTray.anchorView.snp.trailing).offset(6).priority(999)
 			$0.trailing.lessThanOrEqualTo(addSpaceButton.snp.leading).offset(-6).priority(999)
 		}
@@ -912,7 +889,7 @@ final class SidebarViewController: NSViewController {
 		menu.addAction("Copy Link") { [weak self] in
 			NSPasteboard.copyString(tab.url)
 			if let url = URL(string: tab.url) {
-				self?.host?.showCopiedURLToast(for: url, title: tabID == self?.store.activeTabID ? "Copied Current URL" : "Copied Link")
+				self?.host?.showToast(tabID == self?.store.activeTabID ? "Copied Current URL" : "Copied Link", shareURL: url)
 			}
 		}
 		menu.addShareMenuItem(for: URL(string: tab.url).map { [$0] } ?? [tab.url])
@@ -972,57 +949,75 @@ final class SidebarViewController: NSViewController {
 		}
 	}
 
-	private var hasFooterHostContent: Bool {
-		store.primaryNowPlaying != nil || store.sidebarAgentIndicatorLabel != nil
+	private var hasFooterContent: Bool {
+		footerRestingHeight > 0.5
 	}
 
 	private var currentFooterScrollInset: CGFloat {
-		let hostHeight = hasFooterHostContent ? max(footerHost.fittingSize.height, footerHost.bounds.height) : 0
-		let hintHeight = updateHintView.restingHeight
-		let gap: CGFloat = (hostHeight > 1 && hintHeight > 1) ? 6 : 0
-		let total = hostHeight + hintHeight + gap
-		return total > 1 ? total + 12 : 0
+		hasFooterContent ? footerRestingHeight + 12 : 0
 	}
 
 	private func makeFooterView() -> SidebarFooterView {
 		SidebarFooterView(
 			store: store,
+			updater: updater,
 			isAgentPopoverOpen: agentPopover.isVisible,
 			onToggleAgentPopover: { [weak self] in self?.toggleAgentPopover() },
 			onTogglePlayPause: { [weak self] id, playing in self?.host?.togglePlayPause(id, isCurrentlyPlaying: playing) },
 			onToggleMute: { [weak self] in self?.host?.toggleMute($0) },
-			onTogglePiP: { [weak self] in self?.host?.togglePiP($0) }
+			onTogglePiP: { [weak self] in self?.host?.togglePiP($0) },
+			onRestartAndUpdate: { [weak self] in
+				guard let self, let url = self.updater?.restartAndUpdate() else { return }
+				_ = self.store.openTab(url: url, kind: .today, select: true)
+			},
+			onOpenReleaseNotes: { [weak self] url in
+				guard let self else { return }
+				_ = self.store.openTab(url: url, kind: .today, select: true)
+				self.updater?.dismissUpdatedHint()
+			},
+			onDismissUpdated: { [weak self] in self?.updater?.dismissUpdatedHint() },
+			onUpdateHintInteractingChanged: { [weak self] interacting in
+				guard let self else { return }
+				self.isUpdateHintInteracting = interacting
+				if !interacting {
+					self.host?.transientSidebarUIDidDismiss()
+				}
+			},
+			onRestingHeightChanged: { [weak self] height in
+				self?.applyFooterRestingHeight(height)
+			}
 		)
 	}
 
-	private func syncFooterBackdropAndInsets(animated: Bool = false, duration: CFTimeInterval = 0, timing: CAMediaTimingFunction = .mosaicEaseOut) {
-		let hostActive = hasFooterHostContent
-		let hintActive = updateHintView.isDisplayed
-		let applyConstraints = {
-			if hintActive {
-				self.footerAboveUpdateHintConstraint?.update(offset: hostActive ? -6 : 0)
-				self.footerAboveUpdateHintConstraint?.activate()
-			} else {
-				self.footerAboveUpdateHintConstraint?.deactivate()
-			}
-		}
-		if animated, duration > 0 {
-			NSAnimationContext.runAnimationGroup { ctx in
-				ctx.duration = duration
-				ctx.timingFunction = timing
-				ctx.allowsImplicitAnimation = true
-				applyConstraints()
-				self.view.layoutSubtreeIfNeeded()
-			}
-		} else {
-			applyConstraints()
-		}
-		let hasFooter = hostActive || hintActive
-		footerBackdrop.isHidden = !hasFooter
-		let inset = hasFooter ? currentFooterScrollInset : 0
+	private func applyFooterRestingHeight(_ height: CGFloat) {
+		let clamped = height > 0.5 ? height : 0
+		guard abs(clamped - footerRestingHeight) > 0.5 else { return }
+		footerRestingHeight = clamped
+		footerBackdrop.setVisible(hasFooterContent, animated: view.window?.isVisible == true)
+		let inset = currentFooterScrollInset
 		activePage?.setBottomScrollInset(inset)
 		for page in cachedPages.values {
 			page.setBottomScrollInset(inset)
+		}
+		updateBottomBarDivider()
+	}
+
+	func updateBottomBarDivider(for page: SpacePageView? = nil, animated: Bool = true) {
+		if let page, page !== activePage {
+			return
+		}
+		let show = !hasFooterContent && (activePage?.hasBottomOverflow ?? false)
+		guard show != isBottomBarDividerShown else { return }
+		isBottomBarDividerShown = show
+		let target: Float = show ? 1 : 0
+		guard let layer = bottomBarDivider.layer else { return }
+		if animated, view.window?.isVisible == true, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+			layer.animate("opacity", to: target, duration: 0.15, timing: .mosaicEaseOut, key: "bottomDivider")
+		} else {
+			CATransaction.withoutAnimation {
+				layer.removeAnimation(forKey: "bottomDivider")
+				layer.opacity = target
+			}
 		}
 	}
 

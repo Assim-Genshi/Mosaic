@@ -222,7 +222,7 @@ void MosaicConfigureSafariParityPreferences(WKPreferences *preferences) {
             @"ThreadedTimeBasedAnimationsEnabled", @"RespondToThermalPressureAggressively",
             @"ShouldUseServiceWorkerShortTimeout", @"MultiProcessBackForwardCacheEnabled",
             @"SpeculationRulesPrefetchEnabled", @"LinkPrefetchEnabled", @"WebCodecsAV1Enabled", @"WebRTCAV1CodecEnabled",
-            @"FilterLinkDecorationByDefaultEnabled", @"LinkSanitizerEnabled", @"LocalNetworkAccessEnabled",
+            @"FilterLinkDecorationByDefaultEnabled", @"LinkSanitizerEnabled",
             @"VerifyWindowOpenUserGestureFromUIProcess", @"IFrameResourceMonitoringEnabled",
             @"ContextMenuQRCodeDetectionEnabled", @"ImageAnalysisDuringFindInPageEnabled", @"FindInVideoEnabled",
             @"ServiceControlsEnabled", @"ImageControlsEnabled", @"ShowMediaStatsContextMenuItemEnabled",

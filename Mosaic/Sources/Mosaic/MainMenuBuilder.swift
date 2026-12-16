@@ -51,7 +51,8 @@ final class MainMenuController: NSObject, NSMenuDelegate {
 		self.contextProvider = contextProvider
 		let appMenu = Self.build(NSMenu(title: "Mosaic"), [
 			Self.sys("About Mosaic", #selector(NSApplication.orderFrontStandardAboutPanel(_:))), .separator(),
-			AppAction.showSettings.makeMenuItem("Settings…", key: ","), .separator(),
+			AppAction.showSettings.makeMenuItem("Settings…", key: ","),
+			AppAction.importBrowserData.makeMenuItem("Import from Another Browser…"), .separator(),
 			Self.sys("Hide Mosaic", #selector(NSApplication.hide(_:)), "h"),
 			Self.sys("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
 			Self.sys("Show All", #selector(NSApplication.unhideAllApplications(_:))), .separator(),

@@ -79,7 +79,7 @@ class AuxiliaryBrowserWindowController: BrowserWindowController {
 
 	func windowWillClose(_: Notification) {
 		dismissCommandPalette(restoreFocus: false)
-		dismissCopiedURLToast()
+		dismissToast()
 		findBar.dismiss()
 		pageOverlay.retarget(nil)
 		loadingIndicator.retarget(nil)

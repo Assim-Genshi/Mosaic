@@ -132,7 +132,6 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 	private var isShowingExternalAppPrompt = false
 	private(set) var isProcessResponsive = true
 	private var activeNavigation: WKNavigation?
-	private var pendingMainFrameURL: URL?
 	private var pendingHTTPExpectedLength: Int64?
 	private var pendingServerTrust: (host: String, trust: SecTrust)?
 	private var committedEmptyErrors: [ObjectIdentifier: Int] = [:]
@@ -369,7 +368,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 	func exitUnresponsivePage() {
 		clearUnresponsiveState()
 		if !webView.terminateWebProcess() {
-			let failedURL = webView.displayedURL ?? pendingMainFrameURL ?? URL(string: "about:blank")!
+			let failedURL = webView.displayedURL ?? webView.pendingMainFrameURL ?? URL(string: "about:blank")!
 			setError(.repeatedCrash(url: failedURL))
 		}
 	}
@@ -427,7 +426,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 	}
 
 	private func showCommittedEmptyHTTP(status: Int) {
-		let url = webView.url ?? pendingMainFrameURL ?? URL(string: "about:blank")!
+		let url = webView.url ?? webView.pendingMainFrameURL ?? URL(string: "about:blank")!
 		setError(.http(status, url: url, isProvisional: false))
 		if let item = webView.backForwardList.currentItem {
 			if committedEmptyErrors.count >= 32 {
@@ -456,7 +455,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 		guard isCurrentNavigation(navigation) else { return }
 		cancelTrustEvaluation()
 		let info = MosaicNavigationErrorInfo(error: error)
-		let failedURL = info.failingURL ?? pendingMainFrameURL ?? webView.url
+		let failedURL = info.failingURL ?? webView.pendingMainFrameURL ?? webView.url
 		let matchedTrust: SecTrust? = info.copyPeerTrust() ?? {
 			guard let pending = pendingServerTrust,
 			      failedURL?.host(percentEncoded: false)?.lowercased() == pending.host else { return nil }
@@ -578,7 +577,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 		      let appName = externalAppOpener.resolveAppName(url) else { return true }
 		let originHost = action.sourceFrame.securityOrigin.host.nonEmptyTrimmed
 			?? webView.url?.host(percentEncoded: false)?.nonEmptyTrimmed
-			?? pendingMainFrameURL?.host(percentEncoded: false)?.nonEmptyTrimmed
+			?? webView.pendingMainFrameURL?.host(percentEncoded: false)?.nonEmptyTrimmed
 		isShowingExternalAppPrompt = true
 		Task { @MainActor [weak self] in
 			guard let self else { return }
@@ -612,7 +611,9 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 		}
 		if navigationAction.targetFrame?.isMainFrame != false {
 			let url = navigationAction.request.url
-			pendingMainFrameURL = url
+			if let url {
+				self.webView.pendingMainFrameURL = url
+			}
 			if let host = url?.host(percentEncoded: false) {
 				if let bypassed = contentBlockersBypassedHost, host.caseInsensitiveCompare(bypassed) != .orderedSame {
 					contentBlockersBypassedHost = nil
@@ -628,7 +629,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 			webView.lastMainFrameHTTPStatus = http.statusCode
 			if http.statusCode >= 400 {
 				if !navigationResponse.canShowMIMEType {
-					let failedURL = http.url ?? pendingMainFrameURL ?? webView.url ?? URL(string: "about:blank")!
+					let failedURL = http.url ?? webView.pendingMainFrameURL ?? webView.url ?? URL(string: "about:blank")!
 					setError(.http(http.statusCode, url: failedURL, isProvisional: true))
 					onCommitOrFail?()
 					return .cancel
@@ -666,7 +667,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 			{
 				return (.useCredential, URLCredential(trust: trust))
 			}
-			let targetHost = pendingMainFrameURL?.host(percentEncoded: false) ?? webView.url?.host(percentEncoded: false)
+			let targetHost = self.webView.pendingMainFrameURL?.host(percentEncoded: false) ?? webView.url?.host(percentEncoded: false)
 			if targetHost?.caseInsensitiveCompare(space.host) == .orderedSame {
 				pendingServerTrust = (space.host.lowercased(), trust)
 			}
@@ -739,7 +740,7 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 		clearUnresponsiveState()
 		self.webView.overlayState.clearBanner(.pointerLocked)
 		let origin = webView.url?.originKey ?? "none"
-		let failedURL = self.webView.displayedURL ?? pendingMainFrameURL ?? URL(string: "about:blank")!
+		let failedURL = self.webView.displayedURL ?? self.webView.pendingMainFrameURL ?? URL(string: "about:blank")!
 		let reloadReason = PageBanner.ReloadReason(terminationReason: reason)
 		guard webView.window != nil else {
 			pendingRevealReload = reloadReason

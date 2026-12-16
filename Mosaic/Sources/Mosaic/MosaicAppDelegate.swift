@@ -18,8 +18,14 @@ final class AppSession {
 	var privateWindows: [MainWindowController] = []
 
 	private var settingsWindowController: MosaicSettingsWindowController?
+	private var importWindowController: BrowserImportWindowController?
+	private var importTask: Task<Void, Never>?
 	private var isStarted = false
 	@SharedReader(.mcpEnabled) private var mcpEnabled
+
+	var isImporting: Bool {
+		importTask != nil
+	}
 
 	init() {
 		let runtime = MosaicEngineRuntime()
@@ -101,6 +107,52 @@ final class AppSession {
 		return controller
 	}
 
+	func showImportWindow() {
+		if let existing = importWindowController, existing.window?.isVisible == true {
+			existing.present()
+			return
+		}
+		let controller = BrowserImportWindowController(
+			onClose: { [weak self] in self?.importWindowController = nil },
+			onImport: { [weak self] browser in self?.startImport(from: browser) }
+		)
+		importWindowController = controller
+		controller.present()
+	}
+
+	func startImport(from browser: ImportableBrowser) {
+		guard browser == .arc, importTask == nil else { return }
+		mainWindowController.present()
+		mainWindowController.showToast("Now importing... Sit tight!", dwell: nil)
+
+		importTask = Task { @MainActor [weak self] in
+			guard let self else { return }
+			defer { self.importTask = nil }
+			do {
+				let outcome = try await ArcImporter.importAll(into: self.store) { [runtime = self.runtime] profileID, cookies in
+					await runtime.dataStore(for: profileID, isPrivate: false).httpCookieStore.setCookies(cookies)
+				}
+				guard !Task.isCancelled else {
+					self.mainWindowController.dismissToast()
+					return
+				}
+				switch outcome {
+					case .noData:
+						self.mainWindowController.showToast("No Arc data found to import.")
+					case .imported(cookiesSkipped: true):
+						self.mainWindowController.showToast("Couldn't import your cookies, but everything else made it in!")
+					case .imported(cookiesSkipped: false):
+						self.mainWindowController.showToast("Success! We imported all your stuff")
+				}
+			} catch is CancellationError {
+				self.mainWindowController.dismissToast()
+			} catch {
+				guard !Task.isCancelled else { return }
+				self.mainWindowController.showToast("Couldn't import from Arc.")
+			}
+		}
+	}
+
 	func openPrivateWindow(url: URL? = nil, referenceFrame: NSRect? = nil) {
 		let privateStore = BrowserStore.makePrivate(searchEngine: store.searchEngine)
 		let controller = MainWindowController(
@@ -128,6 +180,8 @@ final class AppSession {
 
 	func stop() {
 		isStarted = false
+		importTask?.cancel()
+		importTask = nil
 		updater.stop()
 		mcpController.stop()
 		adblockManager.stop()
@@ -186,8 +240,8 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 		self.menuController = menuController
 		menuController.install()
 
-		session.mainWindowController.present()
-		session.mainWindowController.performLaunchCeremony(session.updater.evaluateLaunchCeremony())
+		let ceremony = session.updater.evaluateLaunchCeremony()
+		session.mainWindowController.present(launchCeremony: ceremony)
 		installGlobalHotKey(for: session.mainWindowController)
 
 		pendingExternalURLs.forEach(openExternalURL)
@@ -276,7 +330,8 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 		let delegates = liveDelegatesForTermination(in: session)
 		let needsTabFlush = session.pool.liveTabCount > 0
 		let needsProcessShutdown = session.extensionManager.nativeMessaging.hasPendingProcesses
-		guard !delegates.isEmpty || needsTabFlush || needsProcessShutdown else {
+		let isRestartingForUpdate = session.updater.isRestartingForUpdate
+		guard !delegates.isEmpty || needsTabFlush || needsProcessShutdown || isRestartingForUpdate else {
 			stopSession(session)
 			session.updater.installStagedUpdateOnQuitIfNeeded()
 			return .terminateNow
@@ -285,11 +340,12 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 		Task { @MainActor [weak self] in
 			defer { self?.isConfirmingTermination = false }
 			if !delegates.isEmpty, !(await MosaicWebViewDelegate.confirmAllUnload(of: delegates)) {
+				session.updater.cancelRestartForUpdate()
 				sender.reply(toApplicationShouldTerminate: false)
 				return
 			}
-			self?.stopSession(session)
-			if needsTabFlush || needsProcessShutdown {
+			let teardown: @MainActor () async -> Void = { [weak self] in
+				self?.stopSession(session)
 				async let flushTabs: Void = {
 					if needsTabFlush {
 						await session.pool.flushAllStates()
@@ -301,6 +357,11 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 					}
 				}()
 				_ = await (flushTabs, reapProcesses)
+			}
+			if isRestartingForUpdate {
+				await session.mainWindowController.performUpdateExit(alongside: teardown)
+			} else {
+				await teardown()
 			}
 			session.updater.installStagedUpdateOnQuitIfNeeded()
 			sender.reply(toApplicationShouldTerminate: true)
@@ -340,6 +401,7 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 				}
 			case .showExtensionsSettings: session.ensureSettingsWindowController().show(tab: .extensions)
 			case .showSettings: session.ensureSettingsWindowController().show()
+			case .importBrowserData: session.showImportWindow()
 			case .smartUndo:
 				if let target = NSApp.validatedTarget(forAction: Selector(("undo:"))) {
 					NSApp.sendAction(Selector(("undo:")), to: target, from: sender)
@@ -439,6 +501,7 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 						return NSApp.keyWindow != nil
 					case .clearHistory, .openChromeWebStore: return activePersistentProfileID != nil
 					case .newProfile, .showHistory: return session != nil
+					case .importBrowserData: return session != nil && session?.isImporting != true
 					default: return true
 				}
 			default: return true

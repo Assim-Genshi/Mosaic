@@ -412,6 +412,41 @@ struct SpaceTheme: Equatable, Hashable, Sendable, Identifiable {
 		guard cleaned.count == 6, let value = UInt64(cleaned, radix: 16) else { return nil }
 		return (Double((value >> 16) & 0xFF) / 255.0, Double((value >> 8) & 0xFF) / 255.0, Double(value & 0xFF) / 255.0)
 	}
+
+	static func isDarkRGB(r: Double, g: Double, b: Double) -> Bool {
+		0.2126 * r + 0.7152 * g + 0.0722 * b < 0.52
+	}
+
+	static func formatHexRGB(r: Double, g: Double, b: Double) -> String {
+		func byte(_ v: Double) -> Int { Int((min(max(v, 0), 1) * 255.0).rounded()) }
+		return String(format: "#%02X%02X%02X", byte(r), byte(g), byte(b))
+	}
+
+	static func resolve(tintHex: String, accentHex: String? = nil) -> SpaceTheme {
+		func normalize(_ hex: String) -> String {
+			let upper = hex.trimmed.uppercased()
+			return upper.hasPrefix("#") ? upper : "#\(upper)"
+		}
+		let normalizedTint = normalize(tintHex)
+		guard let rgb = parseHexRGB(normalizedTint) else { return .graphite }
+		let normalizedAccent = accentHex.map(normalize).flatMap { parseHexRGB($0) != nil ? $0 : nil }
+		if let preset = presets.first(where: {
+			$0.tintHex.uppercased() == normalizedTint
+				&& (normalizedAccent == nil || $0.accentHex.uppercased() == normalizedAccent)
+		}) {
+			return preset
+		}
+		let resolvedAccent: String
+		if let normalizedAccent {
+			resolvedAccent = normalizedAccent
+		} else {
+			let isDark = isDarkRGB(r: rgb.r, g: rgb.g, b: rgb.b)
+			let target = isDark ? 1.0 : 0.0
+			let mix = isDark ? 0.55 : 0.45
+			resolvedAccent = formatHexRGB(r: rgb.r + (target - rgb.r) * mix, g: rgb.g + (target - rgb.g) * mix, b: rgb.b + (target - rgb.b) * mix)
+		}
+		return SpaceTheme(id: "custom:\(normalizedTint)", name: "Custom", tintHex: normalizedTint, accentHex: resolvedAccent)
+	}
 }
 
 enum TabKind: String, Equatable, Hashable, Sendable { case favorite, pinned, today, agent }
