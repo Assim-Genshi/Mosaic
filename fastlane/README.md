@@ -40,7 +40,7 @@ Run macOS tests
 [bundle exec] fastlane mac build
 ```
 
-Build and sign Mosaic.app
+Build, sign, and notarize Mosaic.app
 
 ----
 
