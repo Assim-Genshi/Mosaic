@@ -74,7 +74,7 @@ final class TabSwitcherOverlayView: NSView {
 
 	private let store: BrowserStore
 	private let pool: WebTabPool
-	private let glassView = NSGlassEffectView()
+	private let glassView = MosaicGlassView()
 	private let cardsStack = NSStackView.make(.horizontal, spacing: TabSwitcherOverlayView.cardSpacing)
 	private var cards: [TabSwitcherCardView] = []
 	private var revealTask: Task<Void, Never>?

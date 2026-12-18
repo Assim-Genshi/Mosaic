@@ -8,6 +8,7 @@ import Observation
 import Dependencies
 import IdentifiedCollections
 
+#if compiler(>=6.1)
 @MainActor @Observable
 final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 	typealias CRXDownloader = @Sendable (URL) async throws -> Data
@@ -206,7 +207,9 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 		let config: WKWebExtensionController.Configuration = dataStore.isPersistent ? .init(identifier: profileID) : .nonPersistent()
 		config.defaultWebsiteDataStore = dataStore
 		let webConfig = WKWebViewConfiguration()
-		webConfig.writingToolsBehavior = .none
+		if #available(macOS 15.0, *) {
+			webConfig.writingToolsBehavior = .none
+		}
 		webConfig.websiteDataStore = dataStore
 		webConfig.userContentController = WKUserContentController()
 		config.webViewConfiguration = webConfig
@@ -822,3 +825,179 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 		return (extID, chromeID, hostName)
 	}
 }
+#else
+@MainActor @Observable
+final class ExtensionManager: NSObject {
+	typealias CRXDownloader = @Sendable (URL) async throws -> Data
+
+	@ObservationIgnored @Dependency(\.defaultDatabase) private var database
+	@ObservationIgnored @Dependency(\.uuid) private var uuid
+	@ObservationIgnored @Dependency(\.date.now) private var now
+
+	private(set) var installed: IdentifiedArrayOf<InstalledExtension> = []
+	private(set) var runtimeErrors: [UUID: String] = [:]
+	private(set) var actionRevision: Int = 0
+	private(set) var pinnedActionRevision: Int = 0
+	private(set) var metadataRevision: Int = 0
+	private var installingCount = 0
+	var isInstalling: Bool {
+		installingCount > 0
+	}
+
+	@ObservationIgnored weak var browserHost: (any ExtensionBrowserHost)?
+	@ObservationIgnored var permissionPromptHandler: ((String, String) async -> Bool)?
+	@ObservationIgnored var dataStoreProvider: (UUID) -> WKWebsiteDataStore
+	@ObservationIgnored let nativeMessaging: NativeMessagingBridge
+	@ObservationIgnored let compatBridge: ExtensionCompatBridge
+	@ObservationIgnored private let storageRoot: URL?
+	@ObservationIgnored private var privateHosts: [UUID: UUID] = [:]
+
+	init(
+		storageRoot: URL? = nil,
+		dataStoreProvider: @escaping (UUID) -> WKWebsiteDataStore = { WKWebsiteDataStore(forIdentifier: $0) },
+		nativeMessaging: NativeMessagingBridge = NativeMessagingBridge(),
+		downloadManager: DownloadManager? = .shared,
+		notifications: (any NotificationCenterClient)? = nil,
+		downloader _: @escaping CRXDownloader = ExtensionInstaller.defaultDownload
+	) {
+		self.storageRoot = storageRoot ?? (try? MosaicPaths.subdirectory("Extensions"))
+		self.dataStoreProvider = dataStoreProvider
+		self.nativeMessaging = nativeMessaging
+		compatBridge = ExtensionCompatBridge(downloadManager: downloadManager, notifications: notifications)
+		super.init()
+		compatBridge.hostWindowProvider = { [weak self] in self?.browserHost?.extensionHostWindow() }
+		withErrorReporting {
+			installed = try database.read { try IdentifiedArray(uniqueElements: InstalledExtension.order(by: \.installedAt).fetchAll($0)) }
+		}
+	}
+
+	func attach(to _: WKWebViewConfiguration, profileID _: UUID, isPrivate _: Bool) {}
+	func stop() {
+		compatBridge.stop()
+		nativeMessaging.disconnectAll(immediate: true)
+	}
+
+	func extensions(for profileID: UUID) -> [InstalledExtension] {
+		installed.elements.filter { $0.profileID == profileID }
+	}
+
+	func activeExtensions(for profileID: UUID, matching predicate: (InstalledExtension) -> Bool = { _ in true }) -> [InstalledExtension] {
+		let controllerPID = privateHosts[profileID] ?? profileID
+		let isPrivate = privateHosts[profileID] != nil
+		return installed.elements.filter { $0.profileID == controllerPID && $0.isEnabled && (!isPrivate || $0.allowInPrivate) && predicate($0) }
+	}
+
+	func registerPrivateWindow(host _: any ExtensionBrowserHost, sourceProfileID: UUID, privateProfileID: UUID) {
+		privateHosts[privateProfileID] = sourceProfileID
+	}
+
+	func unregisterPrivateWindow(privateProfileID: UUID) {
+		privateHosts.removeValue(forKey: privateProfileID)
+	}
+
+	func notifyWindowFocused(profileID _: UUID) {}
+	func notifyTabOpened(_: UUID, profileID _: UUID) {}
+	func notifyTabClosed(_: UUID, profileID _: UUID) {}
+	func notifyTabChanged(_: UUID, profileID _: UUID, properties _: MosaicExtensionTabChangedProperties) {}
+	func unregisterPopupWindow(tabID _: UUID, profileID _: UUID) {}
+	func notifyTabActivated(_: UUID, previousTabID _: UUID?, profileID _: UUID) {}
+	func registerPopupWindow(tabID _: UUID, profileID _: UUID, window _: NSWindow, webView _: WKWebView, sourceTabID _: UUID? = nil, sourceFrameID _: Int = 0, url _: URL, onClose _: (@MainActor () -> Void)? = nil) {}
+	func handleAuthChallenge(_: WebAuthChallengeInfo, tabID _: UUID, profileID _: UUID) async -> WebAuthChallengeResponse { .defaultHandling }
+	func notifyCreatedNavigationTarget(sourceTabID _: UUID, sourceFrameID _: Int = 0, targetTabID _: UUID, url _: URL, profileID _: UUID) {}
+	func start() {}
+
+	@discardableResult
+	func installUnpacked(from _: URL, profileID _: UUID) async throws -> InstalledExtension {
+		throw ExtensionInstallError.loadFailed("Chrome extensions require building with macOS 15.4+ SDK (Xcode 16.3+).")
+	}
+
+	@discardableResult
+	func installFromChromeWebStore(_: String, profileID _: UUID, fallbackName _: String? = nil, confirm _: (@MainActor (ExtensionInstallPrompt) async -> Bool)? = nil) async throws -> InstalledExtension {
+		throw ExtensionInstallError.loadFailed("Chrome extensions require building with macOS 15.4+ SDK (Xcode 16.3+).")
+	}
+
+	func setEnabled(_ extensionID: UUID, isEnabled: Bool) async {
+		guard let idx = installed.index(id: extensionID) else { return }
+		installed[idx].isEnabled = isEnabled
+		let record = installed[idx]
+		withErrorReporting { try database.write { try InstalledExtension.upsert { record }.execute($0) } }
+		actionRevision &+= 1; pinnedActionRevision &+= 1; metadataRevision &+= 1
+	}
+
+	func setPinned(_ extensionID: UUID, isPinned: Bool) {
+		guard let idx = installed.index(id: extensionID) else { return }
+		installed[idx].isPinned = isPinned
+		let record = installed[idx]
+		withErrorReporting { try database.write { try InstalledExtension.upsert { record }.execute($0) } }
+		pinnedActionRevision &+= 1; metadataRevision &+= 1
+	}
+
+	func setAllowInPrivate(_ extensionID: UUID, allow: Bool) {
+		guard let idx = installed.index(id: extensionID) else { return }
+		installed[idx].allowInPrivate = allow
+		let record = installed[idx]
+		withErrorReporting { try database.write { try InstalledExtension.upsert { record }.execute($0) } }
+		if record.isPinned { pinnedActionRevision &+= 1 }
+		metadataRevision &+= 1
+	}
+
+	@discardableResult
+	func updateSiteAccess<R>(for extensionID: UUID, _ mutate: (inout ExtensionSiteAccessPolicy) -> R) -> R {
+		var policy = siteAccessPolicy(for: extensionID)
+		let result = mutate(&policy)
+		if let idx = installed.index(id: extensionID) {
+			installed[idx].siteAccessPolicy = policy
+			let record = installed[idx]
+			withErrorReporting { try database.write { try InstalledExtension.upsert { record }.execute($0) } }
+			metadataRevision &+= 1
+		}
+		return result
+	}
+
+	func siteAccessPolicy(for extensionID: UUID) -> ExtensionSiteAccessPolicy {
+		installed[id: extensionID]?.siteAccessPolicy ?? ExtensionSiteAccessPolicy()
+	}
+
+	func uninstall(_ extensionID: UUID) async {
+		let folder = installed[id: extensionID]?.folderName
+		installed.remove(id: extensionID)
+		if let folder, let dirURL = storageRoot?.appending(path: folder, directoryHint: .isDirectory) {
+			try? FileManager.default.removeItem(at: dirURL)
+		}
+		withErrorReporting { try database.write { try InstalledExtension.find(extensionID).delete().execute($0) } }
+		actionRevision &+= 1; pinnedActionRevision &+= 1; metadataRevision &+= 1
+	}
+
+	func removeProfile(_ profileID: UUID) {
+		for record in installed where record.profileID == profileID {
+			if let dirURL = storageRoot?.appending(path: record.folderName, directoryHint: .isDirectory) {
+				try? FileManager.default.removeItem(at: dirURL)
+			}
+		}
+		installed.removeAll { $0.profileID == profileID }
+		actionRevision &+= 1; pinnedActionRevision &+= 1; metadataRevision &+= 1
+	}
+
+	func toolbarItems(for _: UUID, activeTabID _: UUID?, pinnedOnly _: Bool = false) -> [ExtensionToolbarItem] { [] }
+	func triggerAction(for _: UUID, profileID _: UUID, activeTabID _: UUID?, relativeTo _: NSView) {}
+	func optionsPageURL(for _: UUID) -> URL? { nil }
+	func preloadMetadata(for _: UUID) async {}
+	func icon(for _: UUID, size _: CGSize) -> NSImage? { nil }
+	func details(for extensionID: UUID, iconSize _: CGSize) -> ExtensionDetails {
+		ExtensionDetails(
+			icon: nil,
+			description: nil,
+			requestedPatterns: [],
+			permissions: ManifestNormalizer.permissionDescriptions(for: installed[id: extensionID]?.manifestMeta.requiredPermissions ?? []),
+			accessesAllSites: false,
+			hasActiveTabOnly: false,
+			hasOptionsPage: false,
+			siteAccessPolicy: siteAccessPolicy(for: extensionID)
+		)
+	}
+	func webViewConfiguration(for _: URL, profileID _: UUID) -> WKWebViewConfiguration? { nil }
+	func resolveExtensionNavigationURL(_: URL, profileID _: UUID) -> URL? { nil }
+	@discardableResult func openOptionsPage(for _: UUID) -> Bool { false }
+	func sidebarHandle(for _: UUID, profileID _: UUID, activeTabID _: UUID?) -> _WKWebExtensionSidebar? { nil }
+}
+#endif

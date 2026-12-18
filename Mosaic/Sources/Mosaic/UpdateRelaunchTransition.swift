@@ -104,7 +104,7 @@ enum UpdateRelaunchTransition {
 		border.frame = bounds
 		border.borderColor = CGColor.white
 		border.borderWidth = 2
-		border.cornerRadius = hostView.effectiveCornerRadii?.topRight ?? 16
+		border.cornerRadius = hostView.mosaicTopRightCornerRadius(fallback: 16)
 		border.cornerCurve = .continuous
 
 		let mask = CAGradientLayer()
@@ -145,7 +145,7 @@ enum UpdateRelaunchTransition {
 			case .enter: (screenFrame.height + restRect.height / 2 + shadowMargin, restRect.midY, enterDuration, enterCurve)
 			case .exit: (restRect.midY, -(restRect.height / 2 + shadowMargin), exitDuration, exitCurve)
 		}
-		let cornerRadius = window.contentView?.effectiveCornerRadii?.topRight ?? 16
+		let cornerRadius = window.contentView?.mosaicTopRightCornerRadius(fallback: 16) ?? 16
 		let scale = window.backingScaleFactor
 
 		let overlay = NSWindow(contentRect: screenFrame, styleMask: [.borderless], backing: .buffered, defer: false)

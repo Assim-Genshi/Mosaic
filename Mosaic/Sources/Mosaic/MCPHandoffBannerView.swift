@@ -50,7 +50,7 @@ struct MCPHandoffBannerView: View {
 			.padding(.top, 14)
 			.padding(.bottom, 12)
 			.frame(minWidth: 320, idealWidth: 480, maxWidth: 540, alignment: .leading)
-			.glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22))
+			.mosaicGlassEffect(interactive: true, cornerRadius: 22)
 			.shadow(color: .black.opacity(0.28), radius: 16, y: 6)
 		}
 	}

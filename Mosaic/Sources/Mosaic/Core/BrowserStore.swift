@@ -357,9 +357,13 @@ final class BrowserStore {
 		var result = favorites(for: space.profileID) + pinnedTabs(in: spaceID, folderID: nil)
 		func appendFolder(_ folder: Folder) {
 			result.append(contentsOf: pinnedTabs(in: spaceID, folderID: folder.id))
-			childFolders(of: folder.id).forEach(appendFolder)
+			for child in childFolders(of: folder.id) {
+				appendFolder(child)
+			}
 		}
-		rootFolders(in: spaceID).forEach(appendFolder)
+		for root in rootFolders(in: spaceID) {
+			appendFolder(root)
+		}
 		return result + todayTabs(in: spaceID)
 	}
 
@@ -426,7 +430,7 @@ final class BrowserStore {
 		if let saved = space.activeTabID, let tab = tabs[id: saved], tab.belongs(to: space) {
 			return saved
 		}
-		return orderedNavigableTabs(in: space.id).first(where: isFallbackTab)?.id
+		return orderedNavigableTabs(in: space.id).first(where: { isFallbackTab($0) })?.id
 	}
 
 	func setActiveSpaceID(_ spaceID: Space.ID) {

@@ -32,7 +32,11 @@ final class FloatingGlassPanel: NSView, NSTextFieldDelegate {
 	private weak var swallowView: NSView?
 	private weak var previousFirstResponder: NSResponder?
 	private var heightConstraint: Constraint?
+#if compiler(>=6.2)
 	private var mouseMonitor: Any?
+#else
+	nonisolated(unsafe) private var mouseMonitor: Any?
+#endif
 
 	init(body: some View) {
 		super.init(frame: .zero)
@@ -46,7 +50,15 @@ final class FloatingGlassPanel: NSView, NSTextFieldDelegate {
 		fatalError("init(coder:) is unavailable")
 	}
 
+#if compiler(>=6.2)
 	isolated deinit { removeMouseMonitor() }
+#else
+	deinit {
+		if let mouseMonitor {
+			NSEvent.removeMonitor(mouseMonitor)
+		}
+	}
+#endif
 
 	override var mouseDownCanMoveWindow: Bool {
 		false
@@ -99,7 +111,7 @@ final class FloatingGlassPanel: NSView, NSTextFieldDelegate {
 
 	private func configure(bodyHost: NSView) {
 		cardView.applyDropShadow(alpha: 0.28, radius: 22, offset: NSSize(width: 0, height: -8))
-		let glassView = NSGlassEffectView()
+		let glassView = MosaicGlassView()
 		glassView.cornerRadius = 18
 		glassView.effectIsInteractive = true
 		cardView.addSubview(glassView)

@@ -98,7 +98,7 @@ struct SidebarAgentPopoverView: View {
 			}
 		}
 		.frame(maxWidth: .infinity, alignment: .topLeading)
-		.glassEffect(.regular.interactive(), in: .rect(cornerRadius: 16))
+		.mosaicGlassEffect(interactive: true, cornerRadius: 16)
 	}
 
 	private func section(_ title: String, tabs: [TabRecord], isAtWork: Bool, palette: SpacePalette, now: Date) -> some View {

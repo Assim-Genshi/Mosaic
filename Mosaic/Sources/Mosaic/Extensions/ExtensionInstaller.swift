@@ -71,6 +71,7 @@ struct ExtensionSiteAccessPolicy: Codable, Equatable, Hashable, Sendable {
 
 	@MainActor
 	static func normalizeUserSitePattern(_ raw: String) -> String? {
+#if compiler(>=6.1)
 		let trimmed = raw.trimmed
 		guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else { return nil }
 		let candidate: String
@@ -87,6 +88,9 @@ struct ExtensionSiteAccessPolicy: Codable, Equatable, Hashable, Sendable {
 		guard let pattern = try? WKWebExtension.MatchPattern(string: candidate),
 		      !pattern.matchesAllURLs, !pattern.matchesAllHosts, let host = pattern.host, !host.isEmpty else { return nil }
 		return pattern.string
+#else
+		return nil
+#endif
 	}
 }
 
@@ -165,6 +169,7 @@ enum ExtensionInstaller {
 		}
 	}
 
+#if compiler(>=6.1)
 	/// WebKit 27.2 duplicates content-script injection when overlapping path-level patterns are granted;
 	/// collapse to minimal host-level wildcards so every page injects exactly once.
 	@MainActor
@@ -222,6 +227,7 @@ enum ExtensionInstaller {
 			permissions: ManifestNormalizer.permissionDescriptions(for: result.metadata.requiredPermissions)
 		)
 	}
+#endif
 
 	static func isNavigableExtensionResource(_ path: String, manifest: [String: Any]) -> Bool {
 		let pages = [

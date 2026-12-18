@@ -201,7 +201,7 @@ extension WKWebView {
 			delegate?.onInterceptOpenPanel = previousInterceptor
 		}
 
-		let clickError: (any Error)?
+		let clickError: (any Swift.Error)?
 		do {
 			try await nativeClick(nodeID: nodeID)
 			clickError = nil

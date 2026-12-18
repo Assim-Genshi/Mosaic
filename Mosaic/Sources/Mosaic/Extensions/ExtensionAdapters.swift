@@ -39,6 +39,21 @@ extension ExtensionBrowserHost {
 	}
 }
 
+#if compiler(>=6.1)
+typealias MosaicExtensionTabChangedProperties = WKWebExtension.TabChangedProperties
+#else
+struct MosaicExtensionTabChangedProperties: OptionSet {
+	let rawValue: Int
+	static let URL = Self(rawValue: 1 << 0)
+	static let title = Self(rawValue: 1 << 1)
+	static let mutedInfo = Self(rawValue: 1 << 2)
+	static let pinned = Self(rawValue: 1 << 3)
+	static let audible = Self(rawValue: 1 << 4)
+	static let loading = Self(rawValue: 1 << 5)
+}
+#endif
+
+#if compiler(>=6.1)
 @MainActor
 final class MosaicExtensionWindowAdapter: NSObject, WKWebExtensionWindow {
 	let profileID: UUID
@@ -422,3 +437,4 @@ final class ExtensionWindowRegistry {
 		]
 	}
 }
+#endif

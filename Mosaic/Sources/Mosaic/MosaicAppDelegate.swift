@@ -135,7 +135,16 @@ final class AppSession {
 			defer { self.importTask = nil }
 			do {
 				let outcome = try await ArcImporter.importAll(into: self.store) { [runtime = self.runtime] profileID, cookies in
-					await runtime.dataStore(for: profileID, isPrivate: false).httpCookieStore.setCookies(cookies)
+					let cookieStore = runtime.dataStore(for: profileID, isPrivate: false).httpCookieStore
+#if compiler(>=6.2)
+					if #available(macOS 26.0, *) {
+						await cookieStore.setCookies(cookies)
+						return
+					}
+#endif
+					for cookie in cookies {
+						await cookieStore.setCookie(cookie)
+					}
 				}
 				guard !Task.isCancelled else {
 					self.mainWindowController.dismissToast()
@@ -278,7 +287,7 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 		session.mainWindowController.present(launchCeremony: ceremony)
 		installGlobalHotKey(for: session.mainWindowController)
 
-		pendingExternalURLs.forEach(openExternalURL)
+		for url in pendingExternalURLs { openExternalURL(url) }
 		pendingExternalURLs.removeAll()
 	}
 
@@ -302,7 +311,7 @@ public final class MosaicAppDelegate: NSObject, NSApplicationDelegate, NSMenuIte
 	public func application(_: NSApplication, open urls: [URL]) {
 		let webURLs = urls.filter { $0.isHTTPOrHTTPS || $0.isFileURL }
 		guard session != nil else { pendingExternalURLs.append(contentsOf: webURLs); return }
-		webURLs.forEach(openExternalURL)
+		for url in webURLs { openExternalURL(url) }
 	}
 
 	private func openExternalURL(_ url: URL) {
@@ -551,15 +560,31 @@ fileprivate final class GlobalMosaicLiteHotKey {
 	private static let signature: OSType = 0x4D53_4C54 // 'MSLT'
 	private static let identifier: UInt32 = 1
 
+#if compiler(>=6.2)
 	private var eventHandlerRef: EventHandlerRef?
 	private var hotKeyRef: EventHotKeyRef?
+#else
+	nonisolated(unsafe) private var eventHandlerRef: EventHandlerRef?
+	nonisolated(unsafe) private var hotKeyRef: EventHotKeyRef?
+#endif
 	private let onTrigger: @MainActor () -> Void
 
 	init(onTrigger: @escaping @MainActor () -> Void) {
 		self.onTrigger = onTrigger
 	}
 
+#if compiler(>=6.2)
 	isolated deinit { unregister() }
+#else
+	deinit {
+		if let hotKeyRef {
+			UnregisterEventHotKey(hotKeyRef)
+		}
+		if let eventHandlerRef {
+			RemoveEventHandler(eventHandlerRef)
+		}
+	}
+#endif
 
 	func setEnabled(_ enabled: Bool) {
 		enabled ? register() : unregister()

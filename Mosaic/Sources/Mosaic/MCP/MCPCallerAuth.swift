@@ -174,8 +174,9 @@ struct MCPCallerIdentity: Equatable, Sendable {
 	static func auditToken(for pid: pid_t) -> audit_token_t? {
 		guard pid > 0 else { return nil }
 		var taskName: mach_port_name_t = 0
-		guard task_name_for_pid(mach_task_self_, pid, &taskName) == KERN_SUCCESS else { return nil }
-		defer { mach_port_deallocate(mach_task_self_, taskName) }
+		let selfTask = task_self_trap()
+		guard task_name_for_pid(selfTask, pid, &taskName) == KERN_SUCCESS else { return nil }
+		defer { mach_port_deallocate(selfTask, taskName) }
 		var token = audit_token_t()
 		var count = mach_msg_type_number_t(MemoryLayout<audit_token_t>.size / MemoryLayout<integer_t>.size)
 		let kr = withUnsafeMutablePointer(to: &token) {

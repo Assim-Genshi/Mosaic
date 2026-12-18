@@ -2,7 +2,6 @@ import os
 import Darwin
 import WebKit
 import Foundation
-import Synchronization
 
 enum NativeMessagingError: Error, LocalizedError, Equatable, Sendable {
 	case invalidHostName(String), missingExtensionID, hostNotFound(String), invalidManifest(String)
@@ -95,7 +94,11 @@ final class NativeMessagingBridge {
 
 	private struct Session {
 		let extensionID: UUID
+#if compiler(>=6.1)
 		let port: WKWebExtension.MessagePort? // Retained strongly because WebKit does not retain MessagePort across async messages.
+#else
+		let port: AnyObject?
+#endif
 		let process: NativeMessagingProcess
 		let onDisconnect: @MainActor () -> Void
 	}
@@ -107,8 +110,13 @@ final class NativeMessagingBridge {
 	let sigtermGrace: Duration
 
 	private let logger = Logger(subsystem: "build.miguel.Mosaic", category: "NativeMessaging")
+#if compiler(>=6.2)
 	private var sessions: [UUID: Session] = [:]
 	private var terminating: [ObjectIdentifier: NativeMessagingProcess] = [:]
+#else
+	nonisolated(unsafe) private var sessions: [UUID: Session] = [:]
+	nonisolated(unsafe) private var terminating: [ObjectIdentifier: NativeMessagingProcess] = [:]
+#endif
 	private var idleWaiters: [@MainActor () -> Void] = []
 
 	var hasPendingProcesses: Bool {
@@ -133,7 +141,18 @@ final class NativeMessagingBridge {
 		self.sigtermGrace = sigtermGrace
 	}
 
+#if compiler(>=6.2)
 	isolated deinit { disconnectAll(immediate: true) }
+#else
+	deinit {
+		for session in sessions.values {
+			session.process.stop(immediate: true)
+		}
+		for proc in terminating.values {
+			proc.stop(immediate: true)
+		}
+	}
+#endif
 
 	static func defaultSearchDirectories() -> [URL] {
 		let roots = [URL.applicationSupportDirectory, URL(filePath: "/Library/Application Support", directoryHint: .isDirectory)]
@@ -213,7 +232,7 @@ final class NativeMessagingBridge {
 	) async throws -> SendableBox {
 		try checkCapacity(for: extensionID)
 		let sessionID = UUID()
-		let cancelBox = Mutex<(cancelled: Bool, handler: (@MainActor @Sendable () -> Void)?)>((false, nil))
+		let cancelBox = MosaicLock<(cancelled: Bool, handler: (@MainActor @Sendable () -> Void)?)>((false, nil))
 		return try await withTaskCancellationHandler {
 			try await withCheckedThrowingContinuation { continuation in
 				var finished = false, process: NativeMessagingProcess?
@@ -267,6 +286,7 @@ final class NativeMessagingBridge {
 		}
 	}
 
+#if compiler(>=6.1)
 	func connect(
 		port: WKWebExtension.MessagePort, extensionID: UUID, hostName: String, chromeID: String,
 		completionHandler: @escaping ((any Error)?) -> Void
@@ -314,6 +334,7 @@ final class NativeMessagingBridge {
 		completionHandler(nil)
 		proc.start()
 	}
+#endif
 
 	// MARK: - Teardown & Reaping
 
@@ -398,8 +419,8 @@ private final class NativeMessagingProcess: @unchecked Sendable {
 	private let eofGrace: Duration
 	private let sigtermGrace: Duration
 	private let resolve: @Sendable () throws -> NativeMessagingHostManifest
-	private let pidAtomic = Atomic<pid_t>(0)
-	private let stoppedAtomic = Atomic<Bool>(false)
+	private let pidLock = MosaicLock<pid_t>(0)
+	private let stoppedLock = MosaicLock<Bool>(false)
 
 	// Confined to `Self.ioQueue`.
 	private var phase: Phase = .launching
@@ -421,7 +442,7 @@ private final class NativeMessagingProcess: @unchecked Sendable {
 	private var onFinished: (@MainActor @Sendable (ObjectIdentifier) -> Void)?
 
 	var currentPID: pid_t {
-		pidAtomic.load(ordering: .acquiring)
+		pidLock.withLock { $0 }
 	}
 
 	init(
@@ -445,7 +466,7 @@ private final class NativeMessagingProcess: @unchecked Sendable {
 
 	func start() {
 		Self.launchQueue.async {
-			if self.stoppedAtomic.load(ordering: .acquiring) {
+			if self.stoppedLock.withLock({ $0 }) {
 				Self.ioQueue.async { self.finish() }; return
 			}
 			let result = Result {
@@ -475,12 +496,12 @@ private final class NativeMessagingProcess: @unchecked Sendable {
 	}
 
 	func stop(immediate: Bool = false) {
-		stoppedAtomic.store(true, ordering: .releasing)
+		stoppedLock.withLock { $0 = true }
 		Self.ioQueue.async { self.advance(to: immediate ? .sentSIGTERM : .closingEOF) }
 	}
 
 	func forceKillNow() {
-		stoppedAtomic.store(true, ordering: .releasing)
+		stoppedLock.withLock { $0 = true }
 		Self.ioQueue.async { self.advance(to: .sentSIGKILL) }
 	}
 
@@ -493,7 +514,7 @@ private final class NativeMessagingProcess: @unchecked Sendable {
 				finish()
 			case let .success((childPID, inFD, outFD)):
 				pid = childPID
-				pidAtomic.store(childPID, ordering: .releasing)
+				pidLock.withLock { $0 = childPID }
 				let ps = DispatchSource.makeProcessSource(identifier: childPID, eventMask: .exit, queue: Self.ioQueue)
 				ps.setEventHandler { self.handleExit() } // Retains `self` until `tryReap()` succeeds.
 				procSource = ps
@@ -748,7 +769,7 @@ private final class NativeMessagingProcess: @unchecked Sendable {
 		guard posix_spawn_file_actions_adddup2(&actions, childIn, STDIN_FILENO) == 0,
 		      posix_spawn_file_actions_adddup2(&actions, childOut, STDOUT_FILENO) == 0,
 		      posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, mode_t(0)) == 0,
-		      posix_spawn_file_actions_addchdir(&actions, cwd) == 0 else { throw NativeMessagingError.launchFailed("Failed to configure process I/O.") }
+		      posix_spawn_file_actions_addchdir_np(&actions, cwd) == 0 else { throw NativeMessagingError.launchFailed("Failed to configure process I/O.") }
 
 		var attr: posix_spawnattr_t?
 		guard posix_spawnattr_init(&attr) == 0 else { throw launchError(errno) }

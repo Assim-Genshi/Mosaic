@@ -68,7 +68,14 @@ struct ProfilesSettingsTab: View {
 				return nil
 			}
 		}
-		.alert("Delete Profile?", item: $profilePendingDelete) { profile in
+		.alert(
+			"Delete Profile?",
+			isPresented: Binding(
+				get: { profilePendingDelete != nil },
+				set: { if !$0 { profilePendingDelete = nil } }
+			),
+			presenting: profilePendingDelete
+		) { profile in
 			Button("Cancel", role: .cancel) {}
 			Button("Delete", role: .destructive) {
 				store.guardUnload(of: store.tabs(for: profile.id).map(\.id)) { _ in

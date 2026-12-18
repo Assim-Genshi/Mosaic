@@ -575,7 +575,7 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
 	}
 
 	private func makeProgressObservations(_ progress: Progress, for id: Int) -> [NSKeyValueObservation] {
-		let throttle = Mutex<(lastEmit: ContinuousClock.Instant?, lastTotal: Int64)>((nil, -1))
+		let throttle = MosaicLock<(lastEmit: ContinuousClock.Instant?, lastTotal: Int64)>((nil, -1))
 		let onProgress: @Sendable (Progress, NSKeyValueObservedChange<Int64>) -> Void = { [weak self] prog, _ in
 			let (written, total) = (prog.completedUnitCount, prog.totalUnitCount)
 			let shouldDispatch = throttle.withLock { state -> Bool in
@@ -591,8 +591,8 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
 			}
 			guard shouldDispatch else { return }
 			Task { @MainActor [weak self] in
-				guard let self, items[id: id]?.status == .inProgress else { return }
-				mutateItem(id, emitChange: false) {
+				guard let self, self.items[id: id]?.status == .inProgress else { return }
+				self.mutateItem(id, emitChange: false) {
 					if written >= 0 {
 						$0.bytesWritten = written
 					}

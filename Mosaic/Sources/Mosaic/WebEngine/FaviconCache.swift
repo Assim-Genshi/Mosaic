@@ -44,18 +44,18 @@ final class FaviconCache {
 		guard !missingHosts.contains(key), inFlightHosts.insert(key).inserted else { return nil }
 
 		let store = diskStore
-		Task.detached(priority: .utility) { [weak self] in
-			let cg = await store.loadCGImage(forHost: key)
-			await MainActor.run {
-				guard let self else { return }
-				self.inFlightHosts.remove(key)
-				if let cg {
-					let image = NSImage(cgImage: cg, size: NSSize(width: 16, height: 16))
-					self.memoryCache.setObject(image, forKey: key as NSString)
-					self.revision &+= 1
-				} else {
-					self.missingHosts.insert(key)
-				}
+		Task { @MainActor [weak self] in
+			let cg = await Task.detached(priority: .utility) {
+				await store.loadCGImage(forHost: key)
+			}.value
+			guard let self else { return }
+			self.inFlightHosts.remove(key)
+			if let cg {
+				let image = NSImage(cgImage: cg, size: NSSize(width: 16, height: 16))
+				self.memoryCache.setObject(image, forKey: key as NSString)
+				self.revision &+= 1
+			} else {
+				self.missingHosts.insert(key)
 			}
 		}
 		return nil

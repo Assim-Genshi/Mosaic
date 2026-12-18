@@ -1,5 +1,7 @@
 #import "WebKitSPI.h"
 
+#import <dlfcn.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 #pragma clang diagnostic push
@@ -9,7 +11,6 @@
 
 extern void WKContextSetCacheModel(const void *context, uint32_t cacheModel);
 extern void WKContextGarbageCollectJavaScriptObjects(const void *context);
-extern bool WKPageIsPlayingVideoInPictureInPicture(const void *page);
 extern void WKPageSetMayStartMediaWhenInWindow(const void *page, bool mayStart);
 extern void WKPageTerminate(const void *page);
 extern Boolean _CFHostIsDomainTopLevel(CFStringRef domain);
@@ -105,6 +106,7 @@ extern NSString * const _WKTextManipulationTokenUserInfoVisibilityKey;
 
 @interface WKProcessPool (MosaicPrivate)
 + (instancetype)_processPoolWithConfiguration:(_WKProcessPoolConfiguration *)configuration;
+- (instancetype)_initWithConfiguration:(_WKProcessPoolConfiguration *)configuration;
 + (nullable NSArray<_WKWebContentProcessInfo *> *)_webContentProcessInfo;
 - (void)_warmInitialProcess;
 - (void)_clearWebProcessCache;
@@ -113,6 +115,7 @@ extern NSString * const _WKTextManipulationTokenUserInfoVisibilityKey;
 
 @interface WKWebsiteDataStore (MosaicPrivate)
 + (instancetype)_storeWithConfiguration:(_WKWebsiteDataStoreConfiguration *)configuration;
+- (instancetype)_initWithConfiguration:(_WKWebsiteDataStoreConfiguration *)configuration;
 @end
 
 @interface WKWebViewConfiguration (MosaicPrivate)
@@ -143,14 +146,23 @@ extern NSString * const _WKTextManipulationTokenUserInfoVisibilityKey;
 - (BOOL)_isPictureInPictureActive;
 - (void)_togglePictureInPicture;
 - (void)_setNowPlayingMetadataObserver:(void (^ _Nullable)(_WKNowPlayingMetadata * _Nullable))observer;
+- (void)_pauseNowPlayingMediaSession:(void (^)(BOOL ok))completionHandler;
+- (void)_playPredominantOrNowPlayingMediaSession:(void (^)(BOOL ok))completionHandler;
+- (void)_doAfterProcessingAllPendingKeyEvents:(void (^)(void))completionHandler;
 - (void)_setIconLoadingDelegate:(nullable id)delegate;
 - (void)_extractDebugTextWithConfiguration:(_WKTextExtractionConfiguration *)configuration
                          completionHandler:(void (^)(_WKTextExtractionResult * _Nullable))completionHandler;
 - (void)_performInteraction:(_WKTextExtractionInteraction *)interaction
           completionHandler:(void (^)(_WKTextExtractionInteractionResult * _Nullable))completionHandler;
+#if __has_include(<WebKit/WKJSHandle.h>)
 - (void)_requestJSHandleForNodeIdentifier:(NSString *)nodeIdentifier
                                searchText:(nullable NSString *)searchText
                         completionHandler:(void (^)(WKJSHandle * _Nullable handle))completionHandler;
+#else
+- (void)_requestJSHandleForNodeIdentifier:(NSString *)nodeIdentifier
+                               searchText:(nullable NSString *)searchText
+                        completionHandler:(void (^)(id _Nullable handle))completionHandler;
+#endif
 - (void)_setTextManipulationDelegate:(nullable id)delegate;
 - (void)_startTextManipulationsWithConfiguration:(nullable _WKTextManipulationConfiguration *)configuration
                                       completion:(void (^)(void))completion;
@@ -167,24 +179,32 @@ extern NSString * const _WKTextManipulationTokenUserInfoVisibilityKey;
 - (instancetype)init {
     if ((self = [super init])) {
         _WKProcessPoolConfiguration *cfg = [_WKProcessPoolConfiguration new];
-        cfg.usesWebProcessCache = YES;
-        cfg.prewarmsProcessesAutomatically = YES;
-        cfg.processSwapsOnNavigation = YES;
-        cfg.suspendsWebProcessesAggressivelyOnMemoryPressure = YES;
-        _pool = [WKProcessPool _processPoolWithConfiguration:cfg];
+        if ([cfg respondsToSelector:@selector(setUsesWebProcessCache:)]) { cfg.usesWebProcessCache = YES; }
+        if ([cfg respondsToSelector:@selector(setPrewarmsProcessesAutomatically:)]) { cfg.prewarmsProcessesAutomatically = YES; }
+        if ([cfg respondsToSelector:@selector(setProcessSwapsOnNavigation:)]) { cfg.processSwapsOnNavigation = YES; }
+        if ([cfg respondsToSelector:@selector(setSuspendsWebProcessesAggressivelyOnMemoryPressure:)]) {
+            cfg.suspendsWebProcessesAggressivelyOnMemoryPressure = YES;
+        }
+        if ([WKProcessPool respondsToSelector:@selector(_processPoolWithConfiguration:)]) {
+            _pool = [WKProcessPool _processPoolWithConfiguration:cfg];
+        } else if ([WKProcessPool instancesRespondToSelector:@selector(_initWithConfiguration:)]) {
+            _pool = [[WKProcessPool alloc] _initWithConfiguration:cfg];
+        } else {
+            _pool = [WKProcessPool new];
+        }
         WKContextSetCacheModel((__bridge const void *)_pool, 2); // PrimaryWebBrowser
     }
     return self;
 }
 
 + (NSArray<_WKWebContentProcessInfo *> *)webContentProcessInfo {
-    return [WKProcessPool _webContentProcessInfo] ?: @[];
+    return [WKProcessPool respondsToSelector:@selector(_webContentProcessInfo)] ? ([WKProcessPool _webContentProcessInfo] ?: @[]) : @[];
 }
 
 - (id)backingPool { return _pool; }
-- (void)warmInitialProcess { [_pool _warmInitialProcess]; }
-- (void)clearWebProcessCache { [_pool _clearWebProcessCache]; }
-- (void)terminateServiceWorkers { [_pool _terminateServiceWorkers]; }
+- (void)warmInitialProcess { if ([_pool respondsToSelector:@selector(_warmInitialProcess)]) { [_pool _warmInitialProcess]; } }
+- (void)clearWebProcessCache { if ([_pool respondsToSelector:@selector(_clearWebProcessCache)]) { [_pool _clearWebProcessCache]; } }
+- (void)terminateServiceWorkers { if ([_pool respondsToSelector:@selector(_terminateServiceWorkers)]) { [_pool _terminateServiceWorkers]; } }
 - (void)garbageCollectJavaScriptObjects { WKContextGarbageCollectJavaScriptObjects((__bridge const void *)_pool); }
 
 @end
@@ -194,17 +214,25 @@ WKWebsiteDataStore *MosaicCreateTunedDataStore(NSUUID * _Nullable profileID, BOO
     _WKWebsiteDataStoreConfiguration *cfg = isPrivate
         ? [[_WKWebsiteDataStoreConfiguration alloc] initNonPersistentConfiguration]
         : [[_WKWebsiteDataStoreConfiguration alloc] initWithIdentifier:profileID];
-    cfg.networkCacheSpeculativeValidationEnabled = YES;
-    return [WKWebsiteDataStore _storeWithConfiguration:cfg];
+    if ([cfg respondsToSelector:@selector(setNetworkCacheSpeculativeValidationEnabled:)]) {
+        cfg.networkCacheSpeculativeValidationEnabled = YES;
+    }
+    if ([WKWebsiteDataStore respondsToSelector:@selector(_storeWithConfiguration:)]) {
+        return [WKWebsiteDataStore _storeWithConfiguration:cfg];
+    }
+    if ([WKWebsiteDataStore instancesRespondToSelector:@selector(_initWithConfiguration:)]) {
+        return [[WKWebsiteDataStore alloc] _initWithConfiguration:cfg];
+    }
+    return isPrivate ? [WKWebsiteDataStore nonPersistentDataStore] : [WKWebsiteDataStore dataStoreForIdentifier:profileID];
 }
 
 void MosaicConfigureWebViewConfiguration(
     WKWebViewConfiguration *configuration, MosaicProcessPool *processPool, _WKVisitedLinkStore * _Nullable visitedLinkStore, NSString * _Nullable processDisplayName
 ) {
     configuration.processPool = processPool.backingPool;
-    if (visitedLinkStore) { [configuration _setVisitedLinkStore:visitedLinkStore]; }
-    if (processDisplayName) { [configuration _setProcessDisplayName:processDisplayName]; }
-    [configuration _setCPULimit:0.5];
+    if (visitedLinkStore && [configuration respondsToSelector:@selector(_setVisitedLinkStore:)]) { [configuration _setVisitedLinkStore:visitedLinkStore]; }
+    if (processDisplayName && [configuration respondsToSelector:@selector(_setProcessDisplayName:)]) { [configuration _setProcessDisplayName:processDisplayName]; }
+    if ([configuration respondsToSelector:@selector(_setCPULimit:)]) { [configuration _setCPULimit:0.5]; }
 }
 
 void MosaicConfigureSafariParityPreferences(WKPreferences *preferences) {
@@ -402,22 +430,29 @@ static const void *kMosaicPageSuspendedKey = &kMosaicPageSuspendedKey;
 }
 
 - (BOOL)mosaic_canTogglePictureInPicture {
-    if (self._isSuspended || self.mosaic_isPageSuspended || ![self _hasActiveVideoForControlsManager]) { return NO; }
+    BOOL suspended = ([self respondsToSelector:@selector(_isSuspended)] && self._isSuspended) || self.mosaic_isPageSuspended;
+    if (suspended || ![self _hasActiveVideoForControlsManager]) { return NO; }
     [self _updateMediaPlaybackControlsManager];
     return [self _canTogglePictureInPicture];
 }
 
 - (BOOL)mosaic_isPictureInPictureActive {
-    if (!self._isSuspended && !self.mosaic_isPageSuspended && [self _hasActiveVideoForControlsManager]) {
+    BOOL suspended = ([self respondsToSelector:@selector(_isSuspended)] && self._isSuspended) || self.mosaic_isPageSuspended;
+    if (!suspended && [self _hasActiveVideoForControlsManager]) {
         [self _updateMediaPlaybackControlsManager];
     }
     if ([self _isPictureInPictureActive]) { return YES; }
     const void *page = [self _pageRefForTransitionToWKWebView];
-    return page != NULL && WKPageIsPlayingVideoInPictureInPicture(page);
+    typedef bool (*MosaicWKPageIsPlayingPiPFn)(const void *);
+    static MosaicWKPageIsPlayingPiPFn pipFn = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ pipFn = (MosaicWKPageIsPlayingPiPFn)dlsym(RTLD_DEFAULT, "WKPageIsPlayingVideoInPictureInPicture"); });
+    return page != NULL && pipFn != NULL && pipFn(page);
 }
 
 - (void)mosaic_togglePictureInPicture {
-    if (self._isSuspended || self.mosaic_isPageSuspended) { return; }
+    BOOL suspended = ([self respondsToSelector:@selector(_isSuspended)] && self._isSuspended) || self.mosaic_isPageSuspended;
+    if (suspended) { return; }
     [self _updateMediaPlaybackControlsManager];
     [self _togglePictureInPicture];
 }
@@ -444,11 +479,36 @@ static const void *kMosaicPageSuspendedKey = &kMosaicPageSuspendedKey;
 }
 
 - (void)mosaic_setNowPlayingObserver:(void (^ _Nullable)(NSString * _Nullable, NSString * _Nullable, NSString * _Nullable))observer {
+    if (![self respondsToSelector:@selector(_setNowPlayingMetadataObserver:)]) { return; }
     if (!observer) { [self _setNowPlayingMetadataObserver:nil]; return; }
     [self _setNowPlayingMetadataObserver:^(_WKNowPlayingMetadata * _Nullable meta) {
         if (!meta) { observer(nil, nil, nil); return; }
         observer([meta.title copy], [meta.artist copy], [meta.album copy]);
     }];
+}
+
+- (void)mosaic_pauseNowPlayingMediaSession:(void (^)(BOOL))completionHandler {
+    if ([self respondsToSelector:@selector(_pauseNowPlayingMediaSession:)]) {
+        [self _pauseNowPlayingMediaSession:completionHandler];
+    } else {
+        completionHandler(NO);
+    }
+}
+
+- (void)mosaic_playPredominantOrNowPlayingMediaSession:(void (^)(BOOL))completionHandler {
+    if ([self respondsToSelector:@selector(_playPredominantOrNowPlayingMediaSession:)]) {
+        [self _playPredominantOrNowPlayingMediaSession:completionHandler];
+    } else {
+        completionHandler(NO);
+    }
+}
+
+- (void)mosaic_doAfterProcessingAllPendingKeyEvents:(void (^)(void))completionHandler {
+    if ([self respondsToSelector:@selector(_doAfterProcessingAllPendingKeyEvents:)]) {
+        [self _doAfterProcessingAllPendingKeyEvents:completionHandler];
+    } else {
+        MosaicDispatchMain(completionHandler);
+    }
 }
 
 - (void)mosaic_setIconDataHandler:(void (^ _Nullable)(NSString *, NSData *))handler {
@@ -465,7 +525,12 @@ static const void *kMosaicPageSuspendedKey = &kMosaicPageSuspendedKey;
 
 - (void)mosaic_extractTextIncludingStructure:(BOOL)includeStructure useFilters:(BOOL)useFilters completionHandler:(void (^)(NSString * _Nullable))completion {
     if (self._isClosed || self.mosaic_isPageSuspended) { completion(nil); return; }
-    _WKTextExtractionConfiguration *cfg = [_WKTextExtractionConfiguration new];
+    Class cfgClass = NSClassFromString(@"_WKTextExtractionConfiguration");
+    if (!cfgClass || ![self respondsToSelector:@selector(_extractDebugTextWithConfiguration:completionHandler:)]) {
+        completion(nil);
+        return;
+    }
+    _WKTextExtractionConfiguration *cfg = (_WKTextExtractionConfiguration *)[cfgClass new];
     cfg.outputFormat = includeStructure ? 0 : 2;
     cfg.includeURLs = YES;
     cfg.shortenURLs = includeStructure;
@@ -491,7 +556,12 @@ static const void *kMosaicPageSuspendedKey = &kMosaicPageSuspendedKey;
                       scrollDelta:(CGSize)scrollDelta completionHandler:(void (^)(NSString * _Nullable, NSString * _Nullable))completion
 {
     if (self._isClosed || self.mosaic_isPageSuspended) { completion(@"Page is unavailable.", nil); return; }
-    _WKTextExtractionInteraction *interaction = [[_WKTextExtractionInteraction alloc] initWithAction:(NSInteger)action];
+    Class interactionClass = NSClassFromString(@"_WKTextExtractionInteraction");
+    if (!interactionClass || ![self respondsToSelector:@selector(_performInteraction:completionHandler:)]) {
+        completion(@"Native interaction unavailable.", nil);
+        return;
+    }
+    _WKTextExtractionInteraction *interaction = [(_WKTextExtractionInteraction *)[interactionClass alloc] initWithAction:(NSInteger)action];
     if (nodeIdentifier) { interaction.nodeIdentifier = nodeIdentifier; }
     if (locationPointValue) { interaction.location = locationPointValue.pointValue; }
     if (text) { interaction.text = text; }
@@ -509,6 +579,11 @@ static const void *kMosaicPageSuspendedKey = &kMosaicPageSuspendedKey;
                  completionHandler:(void (^)(id _Nullable, NSString * _Nullable))completion
 {
     if (self._isClosed || self.mosaic_isPageSuspended) { completion(nil, @"Page is unavailable."); return; }
+    if (![self respondsToSelector:@selector(_requestJSHandleForNodeIdentifier:searchText:completionHandler:)]) {
+        completion(nil, @"Native JS handle unavailable.");
+        return;
+    }
+#if __has_include(<WebKit/WKJSHandle.h>)
     [self _requestJSHandleForNodeIdentifier:nodeIdentifier searchText:nil completionHandler:^(WKJSHandle * _Nullable handle) {
         if (!handle || self._isClosed || self.mosaic_isPageSuspended) {
             MosaicDispatchMain(^{ completion(nil, handle ? @"Page is unavailable." : [NSString stringWithFormat:@"Element not found for nodeID %@", nodeIdentifier]); });
@@ -523,6 +598,23 @@ static const void *kMosaicPageSuspendedKey = &kMosaicPageSuspendedKey;
             MosaicDispatchMain(^{ completion(result, message); });
         }];
     }];
+#else
+    [self _requestJSHandleForNodeIdentifier:nodeIdentifier searchText:nil completionHandler:^(id _Nullable handle) {
+        if (!handle || self._isClosed || self.mosaic_isPageSuspended) {
+            MosaicDispatchMain(^{ completion(nil, handle ? @"Page is unavailable." : [NSString stringWithFormat:@"Element not found for nodeID %@", nodeIdentifier]); });
+            return;
+        }
+        NSMutableDictionary<NSString *, id> *merged = arguments ? [arguments mutableCopy] : [NSMutableDictionary dictionaryWithCapacity:1];
+        merged[@"el"] = handle;
+        WKContentWorld *world = [handle respondsToSelector:@selector(contentWorld)] ? [handle valueForKey:@"contentWorld"] : nil;
+        WKFrameInfo *sourceFrame = [handle respondsToSelector:@selector(sourceFrame)] ? [handle valueForKey:@"sourceFrame"] : nil;
+        [self callAsyncJavaScript:functionBody arguments:merged inFrame:sourceFrame inContentWorld:(world ?: [WKContentWorld pageWorld])
+                completionHandler:^(id _Nullable result, NSError * _Nullable error) {
+            NSString *message = [MosaicErrorMessage(error, NO) copy];
+            MosaicDispatchMain(^{ completion(result, message); });
+        }];
+    }];
+#endif
 }
 
 - (void)mosaic_startTextManipulationIncludingSubframes:(BOOL)includeSubframes
@@ -641,6 +733,7 @@ static const void *kMosaicPageSuspendedKey = &kMosaicPageSuspendedKey;
 
 @end
 
+#if __has_include(<WebKit/WKWebExtension.h>)
 NSArray<NSString *> *MosaicExtensionContextErrorMessages(WKWebExtensionContext *context) {
     NSMutableArray<NSString *> *messages = [NSMutableArray array];
     for (NSError *error in context.errors) {
@@ -649,6 +742,7 @@ NSArray<NSString *> *MosaicExtensionContextErrorMessages(WKWebExtensionContext *
     }
     return [messages copy];
 }
+#endif
 
 static const void *kMosaicExtensionMenuContextIDKey = &kMosaicExtensionMenuContextIDKey;
 static NSString *gActiveExtensionMenuContextID = nil;
@@ -699,6 +793,30 @@ void MosaicTrackWebExtensionMenuContext(NSString * _Nullable contextID) {
 
 BOOL MosaicIsDomainPublicSuffix(NSString *domain) {
     return domain.length > 0 && _CFHostIsDomainTopLevel((__bridge CFStringRef)domain) != 0;
+}
+
+NSArray<NSDictionary<NSString *, id> *> * _Nullable MosaicTranslateDeclarativeNetRequestRules(
+    NSDictionary<NSString *, NSArray<NSDictionary<NSString *, id> *> *> *rulesBySet,
+    NSArray<NSArray<NSDictionary<NSString *, id> *> *> *orderedRuleSets,
+    NSArray * _Nullable * _Nullable errorStrings
+) {
+    Class cls = NSClassFromString(@"_WKWebExtensionDeclarativeNetRequestTranslator");
+    SEL sel = @selector(translateRules:errorStrings:);
+    if (!cls || ![cls respondsToSelector:sel]) {
+        return nil;
+    }
+    id (*translateFn)(Class, SEL, id, NSArray * _Nullable * _Nullable) =
+        (id (*)(Class, SEL, id, NSArray * _Nullable * _Nullable))objc_msgSend;
+    if (@available(macOS 15.0, *)) {
+        @try {
+            return translateFn(cls, sel, rulesBySet, errorStrings);
+        } @catch (NSException *exception) {
+            if (![exception.name isEqualToString:NSInvalidArgumentException]) {
+                @throw;
+            }
+        }
+    }
+    return translateFn(cls, sel, orderedRuleSets, errorStrings);
 }
 
 #pragma clang diagnostic pop

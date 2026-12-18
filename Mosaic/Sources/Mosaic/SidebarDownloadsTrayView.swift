@@ -2,7 +2,7 @@ import AppKit
 import SnapKit
 import SwiftNavigation
 import IdentifiedCollections
-import QuickLookThumbnailing
+@preconcurrency import QuickLookThumbnailing
 import UniformTypeIdentifiers
 
 @MainActor

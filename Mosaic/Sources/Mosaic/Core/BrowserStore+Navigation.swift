@@ -73,7 +73,7 @@ extension BrowserStore {
 	}
 
 	private func insertTab(_ tab: TabRecord, in spaceID: Space.ID, select: Bool, orderedSiblings: [TabRecord]? = nil) -> TabRecord {
-		let batch = orderedSiblings.map(Self.assignSortOrder) ?? [tab]
+		let batch = orderedSiblings.map { Self.assignSortOrder($0) } ?? [tab]
 		saveTabs(batch, spaceActiveTabs: select ? [(spaceID, tab.id)] : [])
 		if select {
 			setActiveSpaceID(spaceID); activeTabID = tab.id

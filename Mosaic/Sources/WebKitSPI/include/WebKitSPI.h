@@ -76,6 +76,12 @@ WK_SWIFT_UI_ACTOR
                                                         errorStrings:(NSArray<NSString *> * _Nullable * _Nullable)errorStrings;
 @end
 
+FOUNDATION_EXTERN NSArray<NSDictionary<NSString *, id> *> * _Nullable MosaicTranslateDeclarativeNetRequestRules(
+    NSDictionary<NSString *, NSArray<NSDictionary<NSString *, id> *> *> *rulesBySet,
+    NSArray<NSArray<NSDictionary<NSString *, id> *> *> *orderedRuleSets,
+    NSArray * _Nullable * _Nullable errorStrings
+);
+
 WK_SWIFT_UI_ACTOR
 @interface _WKWebExtensionSidebar : NSObject
 @property (nonatomic, copy, readonly, nullable) NSString *title;
@@ -86,10 +92,12 @@ WK_SWIFT_UI_ACTOR
 - (void)willCloseSidebar;
 @end
 
+#if __has_include(<WebKit/WKWebExtension.h>)
 WK_SWIFT_UI_ACTOR
 @interface WKWebExtensionContext (MosaicSPI)
 - (nullable _WKWebExtensionSidebar *)sidebarForTab:(nullable id<WKWebExtensionTab>)tab NS_SWIFT_NAME(sidebar(for:));
 @end
+#endif
 
 WK_SWIFT_UI_ACTOR
 @interface WKWebsiteDataStore (MosaicSPI)
@@ -155,11 +163,11 @@ WK_SWIFT_UI_ACTOR
 @property (nonatomic, readonly, nullable) _WKInspector *_inspector NS_SWIFT_NAME(webInspector);
 
 - (void)_close NS_SWIFT_NAME(closeImmediately());
-- (void)_pauseNowPlayingMediaSession:(void (^)(BOOL ok))completionHandler NS_SWIFT_NAME(pauseNowPlaying(completionHandler:));
-- (void)_playPredominantOrNowPlayingMediaSession:(void (^)(BOOL ok))completionHandler NS_SWIFT_NAME(playNowPlaying(completionHandler:));
+- (void)mosaic_pauseNowPlayingMediaSession:(void (^)(BOOL ok))completionHandler NS_SWIFT_NAME(pauseNowPlaying(completionHandler:));
+- (void)mosaic_playPredominantOrNowPlayingMediaSession:(void (^)(BOOL ok))completionHandler NS_SWIFT_NAME(playNowPlaying(completionHandler:));
 - (void)_setWindowOcclusionDetectionEnabled:(BOOL)enabled NS_SWIFT_NAME(setWindowOcclusionDetectionEnabled(_:));
 - (void)_doAfterNextPresentationUpdate:(WK_SWIFT_UI_ACTOR void (^)(void))updateBlock NS_SWIFT_NAME(doAfterNextPresentationUpdate(_:));
-- (void)_doAfterProcessingAllPendingKeyEvents:(WK_SWIFT_UI_ACTOR void (^)(void))completionHandler NS_SWIFT_NAME(waitForPendingKeyEvents(completionHandler:));
+- (void)mosaic_doAfterProcessingAllPendingKeyEvents:(WK_SWIFT_UI_ACTOR void (^)(void))completionHandler NS_SWIFT_NAME(waitForPendingKeyEvents(completionHandler:));
 - (void)_doAfterProcessingAllPendingMouseEvents:(WK_SWIFT_UI_ACTOR void (^)(void))completionHandler NS_SWIFT_NAME(waitForPendingMouseEvents(completionHandler:));
 - (void)_preconnectToServer:(NSURL *)url NS_SWIFT_NAME(preconnect(to:));
 @end
@@ -223,7 +231,9 @@ WK_SWIFT_UI_ACTOR
 - (nullable SecTrustRef)copyPeerTrust CF_RETURNS_RETAINED;
 @end
 
+#if __has_include(<WebKit/WKWebExtension.h>)
 WK_SWIFT_UI_ACTOR extern NSArray<NSString *> *MosaicExtensionContextErrorMessages(WKWebExtensionContext *context);
+#endif
 WK_SWIFT_UI_ACTOR extern void MosaicTrackWebExtensionMenuContext(NSString * _Nullable contextID);
 extern BOOL MosaicIsDomainPublicSuffix(NSString *domain);
 

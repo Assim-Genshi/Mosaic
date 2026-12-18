@@ -20,62 +20,45 @@ struct SpaceThemeSwatches: View {
 		_page = State(initialValue: SpaceTheme.pageIndex(for: selection) ?? 0)
 	}
 
-	var body: some View {
-		let width = max(148, fixedWidth ?? measuredWidth)
-		let scale = min(1, width / Self.fullWidth)
-		let arrowSize = max(18, floor(32 * scale))
-		let arrowGap: CGFloat = arrowSize >= 26 ? 2 : 1
-		let edgeFade = max(3, floor(6 * scale))
-		let spacing = max(2, floor(5.5 * scale * 2) / 2)
-		let circleSize = min(24, max(10, floor((width - 2 * (arrowSize + arrowGap + edgeFade) - 8 * spacing) / 9)))
-		let pageWidth = 9 * circleSize + 8 * spacing
-		let pageGap = max(spacing, edgeFade + 1)
-		let viewportWidth = pageWidth + 2 * edgeFade
-		let rowHeight = max(arrowSize, ceil(circleSize * 1.14) + 4)
-		let fade = min(0.12, edgeFade / max(1, viewportWidth))
-		let pages = SpaceTheme.presetPages
-		let ringAnim: Animation? = reduceMotion ? nil : .timingCurve(0.22, 1.0, 0.36, 1.0, duration: Self.blendDuration)
-		let scrollAnim: Animation? = reduceMotion ? nil : .timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.40)
+	@MainActor
+	private struct Metrics {
+		let arrowSize: CGFloat
+		let arrowGap: CGFloat
+		let edgeFade: CGFloat
+		let spacing: CGFloat
+		let circleSize: CGFloat
+		let pageWidth: CGFloat
+		let pageGap: CGFloat
+		let viewportWidth: CGFloat
+		let rowHeight: CGFloat
+		let fade: CGFloat
 
-		let row = HStack(spacing: arrowGap) {
-			PageArrowButton(systemName: "chevron.left", label: "Previous Themes", isEnabled: page > 0, size: arrowSize) {
-				stepPage(by: -1, animation: scrollAnim)
-			}
-
-			HStack(spacing: pageGap) {
-				ForEach(Array(pages.enumerated()), id: \.element.id) { pageIndex, themePage in
-					HStack(spacing: spacing) {
-						ForEach(themePage.presets) { preset in
-							SwatchCircle(preset: preset, isSelected: selection.id == preset.id, size: circleSize, ringAnimation: ringAnim) {
-								if preset.id != selection.id { onSelect(preset) }
-							}
-						}
-					}
-					.allowsHitTesting(pageIndex == page)
-				}
-			}
-			.padding(.horizontal, edgeFade)
-			.offset(x: -CGFloat(page) * (pageWidth + pageGap))
-			.frame(width: viewportWidth, height: rowHeight, alignment: .leading)
-			.clipped()
-			.mask {
-				LinearGradient(
-					stops: [.init(color: .clear, location: 0), .init(color: .black, location: fade), .init(color: .black, location: 1 - fade), .init(color: .clear, location: 1)],
-					startPoint: .leading,
-					endPoint: .trailing
-				)
-			}
-
-			PageArrowButton(systemName: "chevron.right", label: "Next Themes", isEnabled: page < pages.count - 1, size: arrowSize) {
-				stepPage(by: 1, animation: scrollAnim)
-			}
+		init(width: CGFloat) {
+			let w = max(148, width)
+			let scale = min(1, w / SpaceThemeSwatches.fullWidth)
+			arrowSize = max(18, floor(32 * scale))
+			arrowGap = arrowSize >= 26 ? 2 : 1
+			edgeFade = max(3, floor(6 * scale))
+			spacing = max(2, floor(5.5 * scale * 2) / 2)
+			circleSize = min(24, max(10, floor((w - 2 * (arrowSize + arrowGap + edgeFade) - 8 * spacing) / 9)))
+			pageWidth = 9 * circleSize + 8 * spacing
+			pageGap = max(spacing, edgeFade + 1)
+			viewportWidth = pageWidth + 2 * edgeFade
+			rowHeight = max(arrowSize, ceil(circleSize * 1.14) + 4)
+			fade = min(0.12, edgeFade / max(1, viewportWidth))
 		}
+	}
+
+	var body: some View {
+		let metrics = Metrics(width: fixedWidth ?? measuredWidth)
+		let scrollAnim: Animation? = reduceMotion ? nil : .timingCurve(0.16, 1.0, 0.3, 1.0, duration: 0.40)
 
 		Group {
 			if fixedWidth != nil {
-				row
+				rowView(metrics: metrics, scrollAnim: scrollAnim)
 			} else {
-				Color.clear.frame(height: rowHeight).overlay { row }
+				Color.clear.frame(height: metrics.rowHeight)
+					.overlay { rowView(metrics: metrics, scrollAnim: scrollAnim) }
 					.onGeometryChange(for: CGFloat.self) { $0.size.width } action: { w in
 						if w > 0, abs(w - measuredWidth) > 0.5 { measuredWidth = w }
 					}
@@ -84,6 +67,46 @@ struct SpaceThemeSwatches: View {
 		.onChange(of: selection.id) { _, _ in
 			if let targetPage = SpaceTheme.pageIndex(for: selection), targetPage != page {
 				withAnimation(scrollAnim) { page = targetPage }
+			}
+		}
+	}
+
+	@ViewBuilder
+	private func rowView(metrics: Metrics, scrollAnim: Animation?) -> some View {
+		let pages = SpaceTheme.presetPages
+		let ringAnim: Animation? = reduceMotion ? nil : .timingCurve(0.22, 1.0, 0.36, 1.0, duration: Self.blendDuration)
+
+		HStack(spacing: metrics.arrowGap) {
+			PageArrowButton(systemName: "chevron.left", label: "Previous Themes", isEnabled: page > 0, size: metrics.arrowSize) {
+				stepPage(by: -1, animation: scrollAnim)
+			}
+
+			HStack(spacing: metrics.pageGap) {
+				ForEach(Array(pages.enumerated()), id: \.element.id) { pageIndex, themePage in
+					HStack(spacing: metrics.spacing) {
+						ForEach(themePage.presets) { preset in
+							SwatchCircle(preset: preset, isSelected: selection.id == preset.id, size: metrics.circleSize, ringAnimation: ringAnim) {
+								if preset.id != selection.id { onSelect(preset) }
+							}
+						}
+					}
+					.allowsHitTesting(pageIndex == page)
+				}
+			}
+			.padding(.horizontal, metrics.edgeFade)
+			.offset(x: -CGFloat(page) * (metrics.pageWidth + metrics.pageGap))
+			.frame(width: metrics.viewportWidth, height: metrics.rowHeight, alignment: .leading)
+			.clipped()
+			.mask {
+				LinearGradient(
+					stops: [.init(color: .clear, location: 0), .init(color: .black, location: metrics.fade), .init(color: .black, location: 1 - metrics.fade), .init(color: .clear, location: 1)],
+					startPoint: .leading,
+					endPoint: .trailing
+				)
+			}
+
+			PageArrowButton(systemName: "chevron.right", label: "Next Themes", isEnabled: page < pages.count - 1, size: metrics.arrowSize) {
+				stepPage(by: 1, animation: scrollAnim)
 			}
 		}
 	}

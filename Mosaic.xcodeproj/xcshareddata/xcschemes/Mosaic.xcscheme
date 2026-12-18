@@ -17,7 +17,7 @@
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "C0AF1A6E30C5C11E0046C4DA"
                BuildableName = "Mosaic.app"
-               BlueprintName = "Mosaic"
+               BlueprintName = "MosaicApp"
                ReferencedContainer = "container:Mosaic.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
@@ -46,7 +46,7 @@
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "C0AF1A6E30C5C11E0046C4DA"
             BuildableName = "Mosaic.app"
-            BlueprintName = "Mosaic"
+            BlueprintName = "MosaicApp"
             ReferencedContainer = "container:Mosaic.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
@@ -63,7 +63,7 @@
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "C0AF1A6E30C5C11E0046C4DA"
             BuildableName = "Mosaic.app"
-            BlueprintName = "Mosaic"
+            BlueprintName = "MosaicApp"
             ReferencedContainer = "container:Mosaic.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>

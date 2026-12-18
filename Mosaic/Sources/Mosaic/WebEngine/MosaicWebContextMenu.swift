@@ -423,6 +423,7 @@ extension MosaicWebViewDelegate {
 	}
 
 	private func resolveExtensionIcon(for item: NSMenuItem) -> NSImage? {
+#if compiler(>=6.1)
 		let size = CGSize(width: 16, height: 16)
 		let contexts = webView.configuration.webExtensionController?.extensionContexts ?? []
 		let context = item.webExtensionContextID.flatMap { id in contexts.first { $0.uniqueIdentifier == id } }
@@ -432,5 +433,8 @@ extension MosaicWebViewDelegate {
 			return cached
 		}
 		return context.webExtension.icon(for: size) ?? context.action(for: nil)?.icon(for: size)
+#else
+		return nil
+#endif
 	}
 }

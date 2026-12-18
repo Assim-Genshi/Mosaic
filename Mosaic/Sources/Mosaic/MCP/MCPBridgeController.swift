@@ -330,11 +330,19 @@ final class MCPBridgeController {
 	}
 
 	private nonisolated static func jsonResult(_ value: Value) -> CallTool.Result {
+#if compiler(>=6.1)
 		.init(content: [.text(text: encodeJSON(value), annotations: nil, _meta: nil)])
+#else
+		.init(content: [.text(encodeJSON(value))])
+#endif
 	}
 
 	private nonisolated static func errorResult(_ message: String) -> CallTool.Result {
+#if compiler(>=6.1)
 		.init(content: [.text(text: message, annotations: nil, _meta: nil)], isError: true)
+#else
+		.init(content: [.text(message)], isError: true)
+#endif
 	}
 
 	func callTool(name: String, arguments: [String: Value]? = nil, callerName: String? = nil) async -> CallTool.Result {
@@ -651,7 +659,11 @@ final class MCPBridgeController {
 			return pngBase64
 		}) {
 			case let .dialog(req): return Self.jsonResult(["screenshot": .null, "dialog": req.mcpValue])
+#if compiler(>=6.1)
 			case let .value(base64): return .init(content: [.image(data: base64, mimeType: "image/png", annotations: nil, _meta: nil)])
+#else
+			case let .value(base64): return .init(content: [.image(data: base64, mimeType: "image/png", metadata: nil)])
+#endif
 		}
 	}
 

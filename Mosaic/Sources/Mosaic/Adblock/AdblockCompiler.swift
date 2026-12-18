@@ -168,7 +168,13 @@ enum AdblockCompiler: Sendable {
 		}
 
 		var nsErrors: NSArray?
-		guard let translated = _WKWebExtensionDeclarativeNetRequestTranslator.translateRules(rulesBySet, errorStrings: &nsErrors) else {
+		let translated: [[String: Any]]?
+		if #available(macOS 26.0, *) {
+			translated = _WKWebExtensionDeclarativeNetRequestTranslator.translateRules(rulesBySet, errorStrings: &nsErrors)
+		} else {
+			translated = MosaicTranslateDeclarativeNetRequestRules(rulesBySet, sets.map(\.rules), &nsErrors)
+		}
+		guard let translated else {
 			throw AdblockError.translatorUnavailable
 		}
 		let bounded = bare.isEmpty ? translated : translated.map { rule -> [String: Any] in

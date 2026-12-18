@@ -687,7 +687,7 @@ private struct PageBannerContent: View {
 				}
 			}
 			.padding(.horizontal, 12).padding(.vertical, 9)
-			.glassEffect(.regular.interactive(), in: .rect(cornerRadius: 12))
+			.mosaicGlassEffect(interactive: true, cornerRadius: 12)
 			.shadow(color: .black.opacity(0.32), radius: 14, y: 4)
 		}
 	}

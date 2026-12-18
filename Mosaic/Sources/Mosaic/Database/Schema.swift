@@ -8,8 +8,8 @@ extension SitePermissionState: QueryBindable {}
 struct Profile: Identifiable, Equatable, Hashable, Sendable {
 	let id: UUID
 	var name: String
-	var createdAt = Date()
-	var searchEngineID = SearchEngine.google.id
+	var createdAt: Date = Date()
+	var searchEngineID: String = SearchEngine.google.id
 	var liveSearchSuggestions = true
 	var autoArchiveHours = 12
 }
@@ -20,8 +20,8 @@ struct Space: Identifiable, Equatable, Hashable, Sendable {
 	var profileID: Profile.ID
 	var name: String
 	var iconName = "✨"
-	var tintHex = SpaceTheme.default.tintHex
-	var accentHex = SpaceTheme.default.accentHex
+	var tintHex: String = SpaceTheme.default.tintHex
+	var accentHex: String = SpaceTheme.default.accentHex
 	var gradientHexes: String?
 	var sortOrder = 0
 	var activeTabID: UUID?
@@ -49,7 +49,7 @@ struct TabRecord: Identifiable, Equatable, Hashable, Sendable {
 	var url: String
 	var pinnedURL: String?
 	var sortOrder = 0
-	var createdAt = Date()
+	var createdAt: Date = Date()
 	var lastActivatedAt: Date?
 	var lastNavigatedAt: Date?
 	var isMuted = false
@@ -71,7 +71,7 @@ struct HistoryVisit: Identifiable, Equatable, Hashable, Sendable {
 	var url: String
 	var title: String
 	var host: String
-	var visitedAt = Date()
+	var visitedAt: Date = Date()
 	var visitCount = 1
 	var typedCount = 0
 }
@@ -86,7 +86,7 @@ struct PaletteSelection: Identifiable, Equatable, Hashable, Sendable {
 
 	let id: ID
 	var targetKey: String
-	var selectedAt = Date()
+	var selectedAt: Date = Date()
 }
 
 @Table("historyVisitsFTS")
@@ -187,7 +187,7 @@ struct InstalledExtension: Identifiable, Equatable, Hashable, Sendable {
 	var isEnabled = true
 	var isPinned = false
 	var allowInPrivate = false
-	var installedAt = Date()
+	var installedAt: Date = Date()
 	@Column("siteAccessPolicyJSON", as: ExtensionSiteAccessPolicy.JSONRepresentation.self)
 	var siteAccessPolicy = ExtensionSiteAccessPolicy()
 	@Column("manifestMetaJSON", as: ExtensionManifestMetadata.JSONRepresentation.self)

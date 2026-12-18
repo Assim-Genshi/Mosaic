@@ -175,7 +175,9 @@ final class MosaicEngineRuntime {
 		}
 		let configuration = WKWebViewConfiguration()
 		configuration.mediaTypesRequiringUserActionForPlayback = .audio
-		configuration.writingToolsBehavior = .none
+		if #available(macOS 15.0, *) {
+			configuration.writingToolsBehavior = .none
+		}
 		configuration.websiteDataStore = dataStore(for: profileID, isPrivate: isPrivate)
 		configuration.applicationNameForUserAgent = Self.safariUserAgentToken
 		let controller = configuration.userContentController
@@ -378,16 +380,24 @@ final class MosaicWebView: WKWebView {
 	}
 
 	func captureHibernationData() async -> PersistedTabState {
-		PersistedTabState(
+		var sessionStorage: Data?
+#if compiler(>=6.2)
+		if #available(macOS 26.0, *), isInteractivePage {
+			sessionStorage = try? await fetchData(of: .sessionStorage)
+		}
+#endif
+		return PersistedTabState(
 			interactionState: interactionState as? Data,
-			sessionStorage: isInteractivePage ? (try? await fetchData(of: .sessionStorage)) : nil
+			sessionStorage: sessionStorage
 		)
 	}
 
 	func restoreHibernationData(_ state: PersistedTabState) async {
-		if let storageData = state.sessionStorage {
+#if compiler(>=6.2)
+		if #available(macOS 26.0, *), let storageData = state.sessionStorage {
 			try? await restoreData(storageData)
 		}
+#endif
 		if let navData = state.interactionState {
 			interactionState = navData
 		}

@@ -855,7 +855,9 @@ class MosaicWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 		if interceptExternalAppURL(navigationAction) {
 			return nil
 		}
-		configuration.writingToolsBehavior = .none
+		if #available(macOS 15.0, *) {
+			configuration.writingToolsBehavior = .none
+		}
 		let url = navigationAction.request.url ?? URL(string: "about:blank")!
 		if openBlankInSameView || forceDownloadOnNavigationCount > 0, !PopupWindowController.isPopupRequest(windowFeatures),
 		   url.isHTTPOrHTTPS || url.scheme?.lowercased() == "blob"

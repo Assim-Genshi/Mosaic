@@ -106,7 +106,7 @@ struct NewSpacePageView: View {
 					.contentShape(.rect(cornerRadius: 10))
 			}
 			.buttonStyle(.plain)
-			.glassEffect(canCreate ? .regular.interactive() : .regular, in: .rect(cornerRadius: 10))
+			.mosaicGlassEffect(interactive: canCreate, cornerRadius: 10)
 			.opacity(canCreate ? 1 : 0.48)
 			.animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: canCreate)
 			.disabled(!canCreate)

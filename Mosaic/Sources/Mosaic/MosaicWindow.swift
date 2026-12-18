@@ -20,9 +20,12 @@ final class ConcentricViewportView: NSView {
 		}
 	}
 
+#if compiler(>=6.2)
+	@available(macOS 26.0, *)
 	override var cornerConfiguration: NSViewCornerConfiguration? {
 		isFramed ? .uniformCorners(radius: .containerConcentric(6)) : nil
 	}
+#endif
 
 	override init(frame frameRect: NSRect) {
 		super.init(frame: frameRect)
@@ -37,13 +40,16 @@ final class ConcentricViewportView: NSView {
 		fatalError("init(coder:) is unavailable")
 	}
 
+#if compiler(>=6.2)
+	@available(macOS 26.0, *)
 	override func viewDidChangeEffectiveCornerRadii() {
 		super.viewDidChangeEffectiveCornerRadii()
 		guard isFramed else { return }
-		cornerRadius = effectiveCornerRadii?.topRight ?? 6
+		cornerRadius = mosaicTopRightCornerRadius(fallback: 6)
 		contentView.layer?.cornerRadius = cornerRadius
 		updateRoundedShadowPath(radius: cornerRadius)
 	}
+#endif
 
 	override func layout() {
 		super.layout()

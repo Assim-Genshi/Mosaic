@@ -88,25 +88,55 @@ extension Locale.Language {
 
 @MainActor
 enum TranslationLanguages {
+	enum AvailabilityStatus: Sendable {
+		case installed, supported, unsupported
+	}
+
 	enum Strategy: Sendable {
 		case lowLatency, highFidelity
+#if compiler(>=6.2)
+		@available(macOS 26.0, *)
 		var value: TranslationSession.Strategy {
 			self == .lowLatency ? .lowLatency : .highFidelity
 		}
+#endif
 	}
 
 	private(set) static var cachedSupported: [Locale.Language] = []
 
 	private nonisolated static func fetchSupported() async -> [Locale.Language] {
-		await LanguageAvailability().supportedLanguages
+		if #available(macOS 15.0, *) {
+			return await LanguageAvailability().supportedLanguages
+		}
+		return []
 	}
 
 	nonisolated static func availabilityStatus(
 		from source: Locale.Language,
 		to target: Locale.Language,
 		strategy: Strategy = .highFidelity
-	) async -> LanguageAvailability.Status {
-		await LanguageAvailability(preferredStrategy: strategy.value).status(from: source, to: target)
+	) async -> AvailabilityStatus {
+#if compiler(>=6.2)
+		if #available(macOS 26.0, *) {
+			let status = await LanguageAvailability(preferredStrategy: strategy.value).status(from: source, to: target)
+			switch status {
+				case .installed: return .installed
+				case .supported: return .supported
+				case .unsupported: return .unsupported
+				@unknown default: return .unsupported
+			}
+		}
+#endif
+		if #available(macOS 15.0, *) {
+			let status = await LanguageAvailability().status(from: source, to: target)
+			switch status {
+				case .installed: return .installed
+				case .supported: return .supported
+				case .unsupported: return .unsupported
+				@unknown default: return .unsupported
+			}
+		}
+		return .unsupported
 	}
 
 	static func supported() async -> [Locale.Language] {
@@ -248,7 +278,11 @@ enum TextManipulationCodec: Sendable {
 			var part = AttributedString(token.content)
 			part[MosaicTokenIDAttribute.self] = token.identifier
 			if token.isExcluded {
-				part.skipsTranslation = true
+#if compiler(>=6.2)
+				if #available(macOS 26.0, *) {
+					part.skipsTranslation = true
+				}
+#endif
 			}
 			result.append(part)
 		}
@@ -275,7 +309,13 @@ enum TextManipulationCodec: Sendable {
 				}
 				continue
 			}
-			let excluded = run.skipsTranslation == true || (originalByID[id]?.isExcluded ?? false)
+			var runSkipsTranslation = false
+#if compiler(>=6.2)
+			if #available(macOS 26.0, *) {
+				runSkipsTranslation = run.skipsTranslation == true
+			}
+#endif
+			let excluded = runSkipsTranslation || (originalByID[id]?.isExcluded ?? false)
 			if let last = merged.indices.last, merged[last].id == id {
 				merged[last].text += pendingPrefix + text
 				pendingPrefix = ""
@@ -613,6 +653,8 @@ final class PageTranslationController {
 		}
 	}
 
+#if compiler(>=6.2)
+	@available(macOS 15.0, *)
 	private nonisolated static func makeDownloadAction(finish: @escaping @Sendable (Bool) -> Void) -> (TranslationSession) async -> Void {
 		{ session in
 			do { try await session.prepareTranslation(); finish(true) }
@@ -621,10 +663,15 @@ final class PageTranslationController {
 	}
 
 	private func prepareDownload(source: Locale.Language, target: Locale.Language, strategy: TranslationLanguages.Strategy, in window: NSWindow) async -> Bool {
-		guard let contentView = window.contentView else { return false }
+		guard #available(macOS 15.0, *), let contentView = window.contentView else { return false }
 		let (stream, cont) = AsyncStream<Bool>.makeStream()
 		let finish: @Sendable (Bool) -> Void = { cont.yield($0); cont.finish() }
-		let config = TranslationSession.Configuration(source: source, target: target, preferredStrategy: strategy.value)
+		let config: TranslationSession.Configuration
+		if #available(macOS 26.0, *) {
+			config = TranslationSession.Configuration(source: source, target: target, preferredStrategy: strategy.value)
+		} else {
+			config = TranslationSession.Configuration(source: source, target: target)
+		}
 		let host = NSHostingView(
 			rootView: Color.clear.frame(width: 1, height: 1).allowsHitTesting(false)
 				.translationTask(config, action: Self.makeDownloadAction(finish: finish))
@@ -642,6 +689,11 @@ final class PageTranslationController {
 		}
 		return false
 	}
+#else
+	private func prepareDownload(source _: Locale.Language, target _: Locale.Language, strategy _: TranslationLanguages.Strategy, in _: NSWindow) async -> Bool {
+		false
+	}
+#endif
 
 	private func resolveStrategy(source: Locale.Language, target: Locale.Language, allowDownloadPrompt: Bool) async -> TranslationLanguages.Strategy? {
 		guard let webView else { return nil }
@@ -717,6 +769,7 @@ final class PageTranslationController {
 		}
 	}
 
+#if compiler(>=6.2)
 	private nonisolated static func runSession(
 		source: Locale.Language,
 		target: Locale.Language,
@@ -724,6 +777,7 @@ final class PageTranslationController {
 		nextBatch: @escaping @Sendable () async -> [MosaicTextManipulationItem],
 		onTranslated: @escaping @MainActor ([MosaicTextManipulationItem]) -> Void
 	) async {
+		guard #available(macOS 26.0, *) else { return }
 		let session = TranslationSession(installedSource: source, target: target, preferredStrategy: strategy.value)
 		defer { session.cancel() }
 
@@ -831,6 +885,15 @@ final class PageTranslationController {
 			await flush(force: true)
 		}
 	}
+#else
+	private nonisolated static func runSession(
+		source _: Locale.Language,
+		target _: Locale.Language,
+		strategy _: TranslationLanguages.Strategy,
+		nextBatch _: @escaping @Sendable () async -> [MosaicTextManipulationItem],
+		onTranslated _: @escaping @MainActor ([MosaicTextManipulationItem]) -> Void
+	) async {}
+#endif
 
 	private func cancelWork() {
 		activeTask?.cancel()

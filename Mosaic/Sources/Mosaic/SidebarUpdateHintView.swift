@@ -43,7 +43,7 @@ struct SidebarUpdateHintCard: View {
 		.frame(maxWidth: .infinity, alignment: .top)
 		.frame(height: cardHeight, alignment: .top)
 		.clipped()
-		.glassEffect(.regular.interactive(), in: .rect(cornerRadius: 12.5))
+		.mosaicGlassEffect(interactive: true, cornerRadius: 12.5)
 		.shadow(color: .black.opacity(0.24), radius: 10, y: 3)
 		.onHover { hovered in
 			isHovered = hovered

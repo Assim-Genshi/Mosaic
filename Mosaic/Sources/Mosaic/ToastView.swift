@@ -185,7 +185,7 @@ private struct ToastPillView: View {
 			.padding(.leading, 15)
 			.padding(.trailing, showsShare ? 8 : 15)
 			.frame(height: 46)
-			.glassEffect(.regular.interactive(), in: .rect(cornerRadius: ToastView.cornerRadius))
+			.mosaicGlassEffect(interactive: true, cornerRadius: ToastView.cornerRadius)
 			.shadow(color: .black.opacity(0.36), radius: 14, y: 6)
 			.scaleEffect(state.isPresented ? (isPulsing ? 0.96 : 1.0) : 0.12, anchor: .top)
 			.opacity(state.isPresented ? 1 : 0)

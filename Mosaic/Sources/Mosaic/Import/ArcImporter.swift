@@ -2,7 +2,6 @@ import WebKit
 import Foundation
 import SQLiteData
 import Dependencies
-import Synchronization
 
 struct ArcProfile: Identifiable, Equatable, Sendable {
 	let id: String
@@ -171,7 +170,7 @@ enum ArcImporter: Sendable {
 		for profile in profiles {
 			try Task.checkCancellation()
 			guard let targetProfileID = profileMap[profile.id], let historyURL = profile.historyURL else { continue }
-			let latestByHost = Mutex<[String: Date]>([:])
+			let latestByHost = MosaicLock<[String: Date]>([:])
 			do {
 				try await ChromiumSQLite.streamHistory(from: historyURL, profileID: targetProfileID) { batch in
 					try await commitHistoryBatch(batch, in: database)

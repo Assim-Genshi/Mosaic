@@ -45,12 +45,28 @@ final class TabLifecycleManager {
 
 		tasks = [
 			Task { [weak self] in
-				for await _ in NotificationCenter.default.messages(of: ProcessInfo.processInfo, for: .thermalStateDidChange) {
+#if compiler(>=6.2)
+				if #available(macOS 26.0, *) {
+					for await _ in NotificationCenter.default.messages(of: ProcessInfo.processInfo, for: .thermalStateDidChange) {
+						await self?.evaluateNow(pressure: .normal)
+					}
+					return
+				}
+#endif
+				for await _ in Self.notificationTicks(name: ProcessInfo.thermalStateDidChangeNotification, object: ProcessInfo.processInfo) {
 					await self?.evaluateNow(pressure: .normal)
 				}
 			},
 			Task { [weak self] in
-				for await _ in NotificationCenter.default.messages(of: ProcessInfo.processInfo, for: .powerStateDidChange) {
+#if compiler(>=6.2)
+				if #available(macOS 26.0, *) {
+					for await _ in NotificationCenter.default.messages(of: ProcessInfo.processInfo, for: .powerStateDidChange) {
+						await self?.evaluateNow(pressure: .normal)
+					}
+					return
+				}
+#endif
+				for await _ in Self.notificationTicks(name: .NSProcessInfoPowerStateDidChange, object: ProcessInfo.processInfo) {
 					await self?.evaluateNow(pressure: .normal)
 				}
 			},
@@ -216,5 +232,20 @@ final class TabLifecycleManager {
 
 	private func hasActiveMedia(in session: WebTabSession) -> Bool {
 		session.isAudioPlaying || session.isPictureInPicture || session.runtimeState.hasActiveMediaCapture || session.webView.isInFullscreenSession
+	}
+
+	private nonisolated static func notificationTicks(name: Notification.Name, object: AnyObject?) -> AsyncStream<Void> {
+		AsyncStream { continuation in
+			let box = MosaicLock<NSObjectProtocol?>(nil)
+			let token = NotificationCenter.default.addObserver(forName: name, object: object, queue: nil) { _ in
+				continuation.yield(())
+			}
+			box.withLock { $0 = token }
+			continuation.onTermination = { _ in
+				if let observer = box.withLock({ let t = $0; $0 = nil; return t }) {
+					NotificationCenter.default.removeObserver(observer)
+				}
+			}
+		}
 	}
 }

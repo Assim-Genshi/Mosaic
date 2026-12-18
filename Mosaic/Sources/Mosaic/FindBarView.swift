@@ -22,7 +22,7 @@ final class FindBarView: NSView, NSTextFieldDelegate {
 		super.init(frame: frameRect)
 		isHidden = true
 		applyDropShadow(alpha: 0.28, radius: 12, offset: NSSize(width: 0, height: -4))
-		let glass = NSGlassEffectView()
+		let glass = MosaicGlassView()
 		glass.cornerRadius = 11
 		glass.effectIsInteractive = true
 		addSubview(glass)

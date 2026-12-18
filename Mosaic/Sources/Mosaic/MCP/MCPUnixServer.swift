@@ -1,7 +1,6 @@
 import MCP
 import Darwin
 import Foundation
-import Synchronization
 
 public enum MCPStdioBridge {
 	public static func run(socketPath: String? = nil) -> Never {
@@ -183,7 +182,7 @@ final class MCPUnixServer: Sendable {
 	private let onAuthorize: AuthorizeHandler
 	private let onCallTool: ToolCallHandler
 	private let queue = DispatchQueue(label: "build.miguel.Mosaic.mcpUnix", qos: .userInitiated)
-	private let state = Mutex(ServerState())
+	private let state = MosaicLock(ServerState())
 
 	var activeConnectionCount: Int {
 		state.withLock { $0.connections.count { $0.caller != nil } }
@@ -345,11 +344,28 @@ final class MCPUnixServer: Sendable {
 							}
 						}
 						let requested = initReq?.params.protocolVersion ?? Version.latest
+#if compiler(>=6.1)
 						let negotiated = Version.supported.contains(requested) ? requested : Version.latest
+#else
+						let negotiated = ["2025-03-26", "2024-11-05"].contains(requested) ? requested : Version.latest
+#endif
+#if compiler(>=6.1)
 						send(Initialize.response(
 							id: id,
 							result: .init(protocolVersion: negotiated, capabilities: Self.serverCapabilities, serverInfo: Self.serverInfo)
 						))
+#else
+						struct InitResultPayload: Encodable {
+							let protocolVersion: String
+							let capabilities: Server.Capabilities
+							let serverInfo: Server.Info
+						}
+						if let data = try? JSONEncoder().encode(InitResultPayload(protocolVersion: negotiated, capabilities: Self.serverCapabilities, serverInfo: Self.serverInfo)),
+						   let initResult = try? JSONDecoder().decode(Initialize.Result.self, from: data)
+						{
+							send(Initialize.response(id: id, result: initResult))
+						}
+#endif
 
 					case Ping.name:
 						send(Ping.response(id: id, result: .init()))

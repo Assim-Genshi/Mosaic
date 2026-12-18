@@ -36,7 +36,7 @@ final class MCPDialogStore {
 	private struct Waiter {
 		let id: UUID
 		let onDialog: @MainActor (PageDialogRequest) -> Void
-		let onAbort: @MainActor (any Error) -> Void
+		let onAbort: @MainActor (any Swift.Error) -> Void
 	}
 
 	private var pendingByTab: [UUID: Pending] = [:]
@@ -103,7 +103,7 @@ final class MCPDialogStore {
 				var finished = false
 				var opTask: Task<Void, Never>?
 
-				@MainActor func finish(_ result: Result<MCPDialogRaceResult<T>, any Error>, cancelOp: Bool = false) {
+				@MainActor func finish(_ result: Result<MCPDialogRaceResult<T>, any Swift.Error>, cancelOp: Bool = false) {
 					guard !finished else { return }
 					finished = true
 					if cancelOp {

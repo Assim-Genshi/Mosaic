@@ -244,9 +244,11 @@ final class WebTabPool {
 	func suspendTab(_ tabID: UUID) async -> Bool {
 		guard let session = sessions[tabID], session.runtimeState.sleepState == .warm, !session.hasPendingRevealReload else { return false }
 		_ = await captureSnapshot(for: tabID, onlyIfMissing: true)
-		if !session.isPrivate, session.webView.isInteractivePage, session.runtimeState.isProcessResponsive {
+#if compiler(>=6.2)
+		if #available(macOS 26.0, *), !session.isPrivate, session.webView.isInteractivePage, session.runtimeState.isProcessResponsive {
 			session.suspendedSessionStorage = try? await session.webView.fetchData(of: .sessionStorage)
 		}
+#endif
 		guard sessions[tabID] === session, session.runtimeState.sleepState == .warm else { return false }
 		session.webView.translation.handleSuspension()
 		guard await session.webView.suspendPage(), sessions[tabID] === session else { return false }

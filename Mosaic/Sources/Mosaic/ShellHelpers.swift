@@ -216,7 +216,7 @@ final class HoverTrackView: NSView {
 @MainActor
 extension NSView {
 	func addSubviews(_ views: NSView...) {
-		views.forEach(addSubview)
+		for view in views { addSubview(view) }
 	}
 
 	func styleRounded(
@@ -694,7 +694,7 @@ private final class PassthroughImageView: NSImageView {
 }
 
 @MainActor
-final class EmojiPickerAnchorView: NSView, @MainActor NSTextInputClient {
+final class EmojiPickerAnchorView: NSView, @preconcurrency NSTextInputClient {
 	weak var anchorView: NSView?
 	var onInsert: ((String) -> Void)?
 	var onDelete: (() -> Void)?
@@ -753,37 +753,43 @@ final class EmojiPickerAnchorView: NSView, @MainActor NSTextInputClient {
 		interpretKeyEvents([event])
 	}
 
-	func insertText(_ string: Any, replacementRange _: NSRange) {
+	nonisolated func insertText(_ string: Any, replacementRange _: NSRange) {
 		let raw = (string as? String) ?? (string as? NSAttributedString)?.string ?? ""
-		if let first = raw.trimmed.first {
-			onInsert?(String(first))
+		MainActor.assumeIsolated {
+			if let first = raw.trimmed.first {
+				onInsert?(String(first))
+			}
 		}
 	}
 
-	override func doCommand(by selector: Selector) {
-		if selector == #selector(NSResponder.deleteBackward(_:)) || selector == #selector(NSResponder.deleteForward(_:)) {
-			onDelete?(); return
+	nonisolated override func doCommand(by selector: Selector) {
+		MainActor.assumeIsolated {
+			if selector == #selector(NSResponder.deleteBackward(_:)) || selector == #selector(NSResponder.deleteForward(_:)) {
+				onDelete?(); return
+			}
+			if selector == #selector(NSResponder.cancelOperation(_:)) {
+				dismiss(); onCancel?(); return
+			}
+			if selector == #selector(NSResponder.insertNewline(_:)) {
+				onSubmit?(); return
+			}
+			super.doCommand(by: selector)
 		}
-		if selector == #selector(NSResponder.cancelOperation(_:)) {
-			dismiss(); onCancel?(); return
-		}
-		if selector == #selector(NSResponder.insertNewline(_:)) {
-			onSubmit?(); return
-		}
-		super.doCommand(by: selector)
 	}
 
-	func setMarkedText(_: Any, selectedRange _: NSRange, replacementRange _: NSRange) {}
-	func unmarkText() {}
-	func selectedRange() -> NSRange { NSRange(location: 0, length: 0) }
-	func markedRange() -> NSRange { NSRange(location: NSNotFound, length: 0) }
-	func hasMarkedText() -> Bool { false }
-	func attributedSubstring(forProposedRange _: NSRange, actualRange _: NSRangePointer?) -> NSAttributedString? { nil }
-	func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
-	func characterIndex(for _: NSPoint) -> Int { 0 }
-	func firstRect(forCharacterRange _: NSRange, actualRange _: NSRangePointer?) -> NSRect {
-		let target = anchorView ?? self
-		return target.window?.convertToScreen(target.convert(target.bounds, to: nil)) ?? .zero
+	nonisolated func setMarkedText(_: Any, selectedRange _: NSRange, replacementRange _: NSRange) {}
+	nonisolated func unmarkText() {}
+	nonisolated func selectedRange() -> NSRange { NSRange(location: 0, length: 0) }
+	nonisolated func markedRange() -> NSRange { NSRange(location: NSNotFound, length: 0) }
+	nonisolated func hasMarkedText() -> Bool { false }
+	nonisolated func attributedSubstring(forProposedRange _: NSRange, actualRange _: NSRangePointer?) -> NSAttributedString? { nil }
+	nonisolated func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
+	nonisolated func characterIndex(for _: NSPoint) -> Int { 0 }
+	nonisolated func firstRect(forCharacterRange _: NSRange, actualRange _: NSRangePointer?) -> NSRect {
+		MainActor.assumeIsolated {
+			let target = anchorView ?? self
+			return target.window?.convertToScreen(target.convert(target.bounds, to: nil)) ?? .zero
+		}
 	}
 }
 
@@ -953,7 +959,15 @@ final class HoverIconButton: NSButton {
 		cv.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "Copied")
 		cv.symbolConfiguration = symbolConfiguration
 		cv.contentTintColor = contentTintColor
-		cv.addSymbolEffect(.drawOff, animated: false)
+#if compiler(>=6.2)
+		if #available(macOS 26.0, *) {
+			cv.addSymbolEffect(.drawOff, animated: false)
+		} else {
+			cv.alphaValue = 0
+		}
+#else
+		cv.alphaValue = 0
+#endif
 		addSubview(cv)
 		checkmarkView = cv
 		syncIconLayers()
@@ -1029,7 +1043,15 @@ final class HoverIconButton: NSButton {
 		isShowingCheckmark = true
 
 		if wasShowing {
-			checkmarkView.addSymbolEffect(.drawOff, animated: false)
+#if compiler(>=6.2)
+			if #available(macOS 26.0, *) {
+				checkmarkView.addSymbolEffect(.drawOff, animated: false)
+			} else {
+				checkmarkView.alphaValue = 0
+			}
+#else
+			checkmarkView.alphaValue = 0
+#endif
 		} else if let layer = iconView.layer {
 			if animated {
 				let easeIn = CAMediaTimingFunction(name: .easeIn)
@@ -1045,10 +1067,24 @@ final class HoverIconButton: NSButton {
 				try? await Task.sleep(for: .milliseconds(wasShowing ? 35 : 165))
 			}
 			guard !Task.isCancelled, let self, let iconView, let checkmarkView else { return }
-			checkmarkView.addSymbolEffect(.drawOn, options: .speed(1.8), animated: animated)
+#if compiler(>=6.2)
+			if #available(macOS 26.0, *) {
+				checkmarkView.addSymbolEffect(.drawOn, options: .speed(1.8), animated: animated)
+				try? await Task.sleep(for: .milliseconds(900))
+				guard !Task.isCancelled else { return }
+				checkmarkView.addSymbolEffect(.drawOff.reversed, options: .speed(2.0), animated: animated)
+			} else {
+				checkmarkView.alphaValue = 1
+				try? await Task.sleep(for: .milliseconds(900))
+				guard !Task.isCancelled else { return }
+				checkmarkView.alphaValue = 0
+			}
+#else
+			checkmarkView.alphaValue = 1
 			try? await Task.sleep(for: .milliseconds(900))
 			guard !Task.isCancelled else { return }
-			checkmarkView.addSymbolEffect(.drawOff.reversed, options: .speed(2.0), animated: animated)
+			checkmarkView.alphaValue = 0
+#endif
 			if animated {
 				try? await Task.sleep(for: .milliseconds(140))
 			}
@@ -1341,7 +1377,11 @@ extension NSMenuItem {
 		} else {
 			self.image = image
 		}
-		preferredImageVisibility = .visible
+#if compiler(>=6.2)
+		if #available(macOS 26.0, *) {
+			preferredImageVisibility = .visible
+		}
+#endif
 	}
 }
 

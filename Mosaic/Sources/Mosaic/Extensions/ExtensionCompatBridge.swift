@@ -1,9 +1,9 @@
 import AppKit
 import WebKit
 import Foundation
-import Synchronization
 import UserNotifications
 
+#if compiler(>=6.1)
 @MainActor
 extension WKWebExtension.MessagePort {
 	func closeSafely(error: (any Swift.Error)? = nil) {
@@ -14,6 +14,7 @@ extension WKWebExtension.MessagePort {
 		}
 	}
 }
+#endif
 
 struct CompatBridgeError: LocalizedError {
 	let errorDescription: String?
@@ -30,7 +31,11 @@ final class ExtensionCompatBridge {
 		let permissions: Set<String>
 		let bundleDirectory: URL
 		let baseURL: URL
+#if compiler(>=6.1)
 		weak var context: WKWebExtensionContext?
+#else
+		weak var context: AnyObject?
+#endif
 	}
 
 	struct SocketKey: Hashable {
@@ -39,7 +44,11 @@ final class ExtensionCompatBridge {
 	}
 
 	struct ActiveWebSocket {
+#if compiler(>=6.1)
 		weak var port: WKWebExtension.MessagePort?
+#else
+		weak var port: AnyObject?
+#endif
 		let task: URLSessionWebSocketTask
 		var receiveTask: Task<Void, Never>?
 	}
@@ -106,7 +115,9 @@ final class ExtensionCompatBridge {
 	var webSockets: [SocketKey: ActiveWebSocket] = [:]
 	var webSocketSession: URLSession?
 	var fetchSession: URLSession?
+#if compiler(>=6.1)
 	private var portsByExtension: [UUID: [ObjectIdentifier: WKWebExtension.MessagePort]] = [:]
+#endif
 	private var authListeningPorts: Set<ObjectIdentifier> = []
 	private var portWaiters: [UUID: [Int: @MainActor () -> Void]] = [:]
 	private var authReadyWaiters: [UUID: [Int: @MainActor () -> Void]] = [:]
@@ -159,6 +170,7 @@ final class ExtensionCompatBridge {
 		return router
 	}
 
+#if compiler(>=6.1)
 	func register(extensionID: UUID, permissions: Set<String>, bundleDirectory: URL, baseURL: URL, context: WKWebExtensionContext? = nil) {
 		registrations[extensionID] = Registration(
 			permissions: permissions,
@@ -167,13 +179,25 @@ final class ExtensionCompatBridge {
 			context: context
 		)
 	}
+#else
+	func register(extensionID: UUID, permissions: Set<String>, bundleDirectory: URL, baseURL: URL, context: AnyObject? = nil) {
+		registrations[extensionID] = Registration(
+			permissions: permissions,
+			bundleDirectory: bundleDirectory.resolvingSymlinksInPath().standardizedFileURL,
+			baseURL: baseURL,
+			context: context
+		)
+	}
+#endif
 
 	func unregister(extensionID: UUID) {
 		registrations.removeValue(forKey: extensionID)
+#if compiler(>=6.1)
 		for (key, port) in portsByExtension.removeValue(forKey: extensionID) ?? [:] {
 			cleanupPortResources(for: key)
 			port.closeSafely()
 		}
+#endif
 		portWaiters.removeValue(forKey: extensionID)?.values.forEach { $0() }
 		authReadyWaiters.removeValue(forKey: extensionID)?.values.forEach { $0() }
 		if let active = activeNotifications.removeValue(forKey: extensionID), !active.isEmpty {
@@ -181,6 +205,7 @@ final class ExtensionCompatBridge {
 		}
 	}
 
+#if compiler(>=6.1)
 	func attach(port: WKWebExtension.MessagePort, extensionID: UUID) {
 		let key = ObjectIdentifier(port)
 		portsByExtension[extensionID, default: [:]][key] = port
@@ -197,6 +222,7 @@ final class ExtensionCompatBridge {
 		}
 		portWaiters.removeValue(forKey: extensionID)?.values.forEach { $0() }
 	}
+#endif
 
 	private func cleanupPortResources(for portKey: ObjectIdentifier) {
 		authListeningPorts.remove(portKey)
@@ -207,7 +233,9 @@ final class ExtensionCompatBridge {
 	}
 
 	func stop() {
-		Array(registrations.keys).forEach(unregister(extensionID:))
+		for extID in Array(registrations.keys) {
+			unregister(extensionID: extID)
+		}
 		downloadManager?.onItemCreated = nil
 		downloadManager?.onItemChanged = nil
 		downloadManager?.onItemErased = nil
@@ -217,6 +245,7 @@ final class ExtensionCompatBridge {
 	// MARK: - Auth Challenges & Navigation Targets
 
 	func dispatchAuthChallenge(_ challenge: WebAuthChallengeInfo, tabMeta: [String: Any], candidateIDs: [UUID], timeoutSeconds: Double = 5.0) async -> WebAuthChallengeResponse {
+#if compiler(>=6.1)
 		let details: [String: Any] = [
 			"requestId": challenge.requestID, "url": challenge.url.absoluteString, "method": "GET",
 			"frameId": 0, "parentFrameId": -1, "tabId": -1, "type": challenge.isMainFrame ? "main_frame" : "other",
@@ -245,10 +274,12 @@ final class ExtensionCompatBridge {
 				return response
 			}
 		}
+#endif
 		return .defaultHandling
 	}
 
 	func emitCreatedNavigationTarget(url: URL, sourceFrameID: Int, sourceTabMeta: [String: Any], targetTabMeta: [String: Any], extensionIDs: [UUID]) {
+#if compiler(>=6.1)
 		let details: [String: Any] = [
 			"sourceTabId": -1, "sourceProcessId": -1, "sourceFrameId": sourceFrameID,
 			"url": url.absoluteString, "tabId": -1, "timeStamp": Date().timeIntervalSince1970 * 1000,
@@ -256,10 +287,12 @@ final class ExtensionCompatBridge {
 		for extID in extensionIDs where hasPermission("webNavigation", for: extID) {
 			sendEvent("webNavigation.onCreatedNavigationTarget", args: [details, sourceTabMeta, targetTabMeta], to: extID)
 		}
+#endif
 	}
 
 	// MARK: - Wire Routing & RPCs
 
+#if compiler(>=6.1)
 	private func handleIncoming(_ dict: [String: Any], from port: WKWebExtension.MessagePort, portKey: ObjectIdentifier, extensionID: UUID) {
 		if let replyTo = Self.intValue(dict["replyTo"]) {
 			pendingAuthCalls.removeValue(forKey: replyTo)?.resume(Self.parseAuthResponse(dict["result"] as? [String: Any] ?? [:]))
@@ -296,6 +329,7 @@ final class ExtensionCompatBridge {
 			afterReply?()
 		}
 	}
+#endif
 
 	private func handleRPC(
 		method: String,
@@ -364,7 +398,7 @@ final class ExtensionCompatBridge {
 			case "search":
 				guard let manager = downloadManager else { return [[String: Any]]() }
 				let matches = manager.currentItems().filter { Self.matchesDownload($0, params: params) }
-				return (Self.intValue(params["limit"]).flatMap { $0 > 0 ? Array(matches.prefix($0)) : nil } ?? matches).map(Self.encodeDownloadItem)
+				return (Self.intValue(params["limit"]).flatMap { $0 > 0 ? Array(matches.prefix($0)) : nil } ?? matches).map { Self.encodeDownloadItem($0) }
 			case "cancel", "open", "show":
 				if let manager = downloadManager, let id = Self.intValue(params["id"]), let item = manager.currentItem(for: id) {
 					if action == "cancel" {
@@ -398,18 +432,27 @@ final class ExtensionCompatBridge {
 		if let checker = hostAccessChecker {
 			return checker(extensionID, url)
 		}
+#if compiler(>=6.1)
 		return registrations[extensionID]?.context?.hasAccess(to: url) ?? false
+#else
+		return false
+#endif
 	}
 
 	func dataStore(for extensionID: UUID) -> WKWebsiteDataStore? {
 		if let provider = dataStoreProvider {
 			return provider(extensionID)
 		}
+#if compiler(>=6.1)
 		let ctx = registrations[extensionID]?.context
 		return ctx?.webViewConfiguration?.websiteDataStore ?? ctx?.webExtensionController?.configuration.defaultWebsiteDataStore
+#else
+		return nil
+#endif
 	}
 
 	private func handleNotificationAction(event: String, args: [Any], extensionID: UUID) {
+#if compiler(>=6.1)
 		if !(portsByExtension[extensionID]?.isEmpty ?? true) {
 			sendEvent(event, args: args, to: extensionID)
 		} else if registrations[extensionID]?.context != nil {
@@ -419,8 +462,10 @@ final class ExtensionCompatBridge {
 				sendEvent(event, args: args, to: extensionID)
 			}
 		}
+#endif
 	}
 
+#if compiler(>=6.1)
 	private func ensurePort(for extensionID: UUID, timeoutMs: Int) async {
 		guard portsByExtension[extensionID]?.isEmpty ?? true else { return }
 		try? await registrations[extensionID]?.context?.loadBackgroundContent()
@@ -446,6 +491,7 @@ final class ExtensionCompatBridge {
 			}
 		})
 	}
+#endif
 
 	private func resolveBundleResource(_ raw: String, for extensionID: UUID) -> String? {
 		guard let reg = registrations[extensionID], !raw.isEmpty,
@@ -462,9 +508,11 @@ final class ExtensionCompatBridge {
 		registrations[extensionID]?.permissions.contains(permission) == true
 	}
 
+#if compiler(>=6.1)
 	private func activeAuthPort(for extensionID: UUID) -> (ObjectIdentifier, WKWebExtension.MessagePort)? {
 		portsByExtension[extensionID]?.first { !$0.value.isDisconnected && authListeningPorts.contains($0.key) }
 	}
+#endif
 
 	private static func parseAuthResponse(_ result: [String: Any]) -> WebAuthChallengeResponse {
 		if result["cancel"] as? Bool == true {
@@ -482,7 +530,7 @@ final class ExtensionCompatBridge {
 		cleanup: @escaping @MainActor (Int) -> Void
 	) async -> T {
 		let id = nextCallID; nextCallID += 1
-		let finishBox = Mutex<(@MainActor (T) -> Void)?>(nil)
+		let finishBox = MosaicLock<(@MainActor (T) -> Void)?>(nil)
 		return await withTaskCancellationHandler {
 			await withCheckedContinuation { continuation in
 				guard !Task.isCancelled else { continuation.resume(returning: defaultValue); return }
@@ -502,6 +550,7 @@ final class ExtensionCompatBridge {
 		}
 	}
 
+#if compiler(>=6.1)
 	func emit(_ event: String, args: [Any], to port: WKWebExtension.MessagePort?) {
 		guard let port, !port.isDisconnected else { return }
 		port.sendMessage(["event": event, "args": args], completionHandler: nil)
@@ -512,6 +561,9 @@ final class ExtensionCompatBridge {
 			emit(event, args: args, to: port)
 		}
 	}
+#else
+	private func sendEvent(_: String, args _: [Any], to _: UUID) {}
+#endif
 
 	private func broadcastDownloadEvent(_ event: String, isPrivate: Bool, args: () -> [Any]?) {
 		guard !isPrivate else { return }

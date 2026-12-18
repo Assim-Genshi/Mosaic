@@ -1,6 +1,5 @@
 import WebKit
 import Foundation
-import Synchronization
 
 extension ExtensionCompatBridge {
 	private static let maxFetchResponseBytes = 16 * 1024 * 1024
@@ -37,6 +36,7 @@ extension ExtensionCompatBridge {
 
 	// MARK: - Service Worker WebSocket Proxy
 
+#if compiler(>=6.1)
 	func handleWebSocketEvent(_ op: String, args: [Any], from port: WKWebExtension.MessagePort, portKey: ObjectIdentifier, baseURL: URL?) {
 		guard let id = Self.intValue(args.first) else { return }
 		let key = SocketKey(portKey: portKey, id: id)
@@ -104,6 +104,9 @@ extension ExtensionCompatBridge {
 			emit("ws.open", args: [key.id, openProto ?? ""], to: webSockets[key]?.port)
 		}
 	}
+#else
+	fileprivate func handleWebSocketDelegateEvent(taskID _: Int, openProto _: String? = nil, close _: (hadError: Bool, code: Int, reason: String, wasClean: Bool)? = nil) {}
+#endif
 
 	private func removeWebSocket(for key: SocketKey, cancel: Bool) -> ActiveWebSocket? {
 		guard let entry = webSockets.removeValue(forKey: key) else { return nil }
@@ -116,10 +119,12 @@ extension ExtensionCompatBridge {
 
 	private func finishWebSocket(_ key: SocketKey, hadError: Bool, code: Int, reason: String, wasClean: Bool) {
 		guard let entry = removeWebSocket(for: key, cancel: false) else { return }
+#if compiler(>=6.1)
 		if hadError {
 			emit("ws.error", args: [key.id], to: entry.port)
 		}
 		emit("ws.close", args: [key.id, code, reason, wasClean], to: entry.port)
+#endif
 	}
 
 	// MARK: - Service Worker Credentialed Fetch Proxy
@@ -265,7 +270,7 @@ extension ExtensionCompatBridge {
 
 final class FetchRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
 	enum Outcome: Sendable { case none, blockedOpaque, error }
-	let state = Mutex((redirected: false, outcome: Outcome.none))
+	let state = MosaicLock((redirected: false, outcome: Outcome.none))
 	let onRedirect: @Sendable (FetchRedirectDelegate, HTTPURLResponse, URLRequest) async -> URLRequest?
 	init(onRedirect: @escaping @Sendable (FetchRedirectDelegate, HTTPURLResponse, URLRequest) async -> URLRequest?) {
 		self.onRedirect = onRedirect

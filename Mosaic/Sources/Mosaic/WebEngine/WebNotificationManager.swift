@@ -1,7 +1,7 @@
 import AppKit
 import WebKit
 import Foundation
-import UserNotifications
+@preconcurrency import UserNotifications
 
 struct MosaicNotificationRequest: Equatable, Sendable {
 	let identifier: String
@@ -235,7 +235,7 @@ final class WebNotificationManager {
 			return p
 		}()
 		controller.addScriptMessageHandler(proxy, contentWorld: .page, name: Self.messageHandlerName)
-		if let seedHost = initialURL.flatMap(Self.eligibleHost(for:)) {
+		if let seedHost = initialURL.flatMap({ Self.eligibleHost(for: $0) }) {
 			let perm = store.sitePermission(.notifications, for: seedHost, profileID: profileID)
 			if perm != .default {
 				controller.addUserScript(WKUserScript(
@@ -261,7 +261,7 @@ final class WebNotificationManager {
 		if webView.isInteractivePage {
 			webView.callAsyncJavaScript("window.__mosaicSetNotificationPermission?.(perm);", arguments: ["perm": permission.rawValue], in: nil, in: .page)
 		}
-		if let host = webView.url.flatMap(eligibleHost(for:)) {
+		if let host = webView.url.flatMap({ eligibleHost(for: $0) }) {
 			webView.configuration.userContentController.addUserScript(WKUserScript(
 				source: "if (location.hostname.toLowerCase() === \(host.jsonEncoded)) window.__mosaicSetNotificationPermission?.(\(permission.rawValue.jsonEncoded));",
 				injectionTime: .atDocumentStart,

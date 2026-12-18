@@ -121,7 +121,11 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 	private var lastAnimatedDownloadID: Int?
 	private var autoPiPTabID: UUID?
 	private var autoPiPTimeout: Task<Void, Never>?
+#if compiler(>=6.2)
 	private var appActivationObservers: [NotificationCenter.ObservationToken] = []
+#else
+	private var appActivationObservers: [any NSObjectProtocol] = []
+#endif
 	private var observationTokens: [ObserveToken] = []
 	private var isStarted = false
 	private var lastHandoffKey: (url: URL, title: String)?
@@ -281,6 +285,7 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 
 	private func configureLifecycle() {
 		let center = NotificationCenter.default
+#if compiler(>=6.2)
 		appActivationObservers = [
 			center.addObserver(of: NSApp, for: .didResignActive) { [weak self] _ in
 				guard let self, self.window?.isVisible == true || NSApp.isHidden, self.window?.isMiniaturized != true,
@@ -293,6 +298,24 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 				}
 			},
 		]
+#else
+		appActivationObservers = [
+			center.addObserver(forName: NSApplication.didResignActiveNotification, object: NSApp, queue: .main) { [weak self] _ in
+				MainActor.assumeIsolated {
+					guard let self, self.window?.isVisible == true || NSApp.isHidden, self.window?.isMiniaturized != true,
+					      self.window?.attachedSheet == nil, self.activePeek == nil, let id = self.displayedTabID else { return }
+					self.maybeEnterAutoPiP(for: id)
+				}
+			},
+			center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: NSApp, queue: .main) { [weak self] _ in
+				MainActor.assumeIsolated {
+					if let self, let id = self.displayedTabID {
+						self.exitAutoPiPIfNeeded(for: id)
+					}
+				}
+			},
+		]
+#endif
 		guard let lifecycleManager else { return }
 		lifecycleManager.onAutoArchiveTick = { [weak self] in self?.archiveExpiredMosaicLiteWindows() }
 		lifecycleManager.start()
@@ -633,7 +656,8 @@ final class MainWindowController: BrowserWindowController, QLPreviewPanelDataSou
 			let oldWebView = pool.webView(for: oldID)
 			if let oldWebView {
 				if !oldWebView.isInFullscreenSession {
-					Task { [weak self] in await self?.pool.captureSnapshot(for: oldID) }
+					let pool = self.pool
+					Task { @MainActor in _ = await pool.captureSnapshot(for: oldID) }
 				}
 				maybeEnterAutoPiP(for: oldID)
 				if oldWebView.isInspectorVisible {

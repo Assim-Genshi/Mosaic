@@ -118,16 +118,19 @@ final class BrowserImportWindowController: NSWindowController, NSWindowDelegate 
 }
 
 @MainActor
-private final class WindowGlassView: NSGlassEffectView {
+private final class WindowGlassView: MosaicGlassView {
 	override func viewDidMoveToWindow() {
 		super.viewDidMoveToWindow()
 		syncCornerRadius()
 	}
 
+#if compiler(>=6.2)
+	@available(macOS 26.0, *)
 	override func viewDidChangeEffectiveCornerRadii() {
 		super.viewDidChangeEffectiveCornerRadii()
 		syncCornerRadius()
 	}
+#endif
 
 	override func layout() {
 		super.layout()
@@ -135,7 +138,7 @@ private final class WindowGlassView: NSGlassEffectView {
 	}
 
 	private func syncCornerRadius() {
-		let radius = superview?.effectiveCornerRadii?.topRight ?? 16
+		let radius = superview?.mosaicTopRightCornerRadius(fallback: 16) ?? 16
 		if cornerRadius != radius {
 			cornerRadius = radius
 		}
